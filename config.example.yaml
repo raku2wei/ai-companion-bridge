@@ -1,0 +1,80 @@
+# ai-companion-bridge 設定ファイル(サンプル)
+#
+# 使い方: このファイルを config.yaml としてコピーし、環境に合わせて編集する。
+#   cp config.example.yaml config.yaml
+#
+# AITuberKit(外部連携モード) と マネージャーセッション(Claude Code)を
+# 中継するブリッジの設定。
+
+server:
+  # AITuberKit は同一マシンから ws://localhost:8000/ws へ接続するため 127.0.0.1 で待ち受ける。
+  # 注: 環境によってはファイアウォールにより 0.0.0.0 バインドの Python プロセスへの
+  #     着信が(ループバック含め)ブロックされることがある。他端末から接続したい
+  #     場合は 0.0.0.0 に変更のうえ、OS のファイアウォール設定で Python への
+  #     着信を許可すること。
+  host: "127.0.0.1"
+  port: 8000
+  # AITuberKit の NEXT_PUBLIC_EXTERNAL_LINKAGE_URL のパス部分と合わせる
+  ws_path: "/ws"
+
+character:
+  # <dir>/<id>.yaml と <dir>/<id>.system.md を読み込む
+  id: "sample"
+  # キャラ定義ディレクトリ(この config.yaml からの相対パス、または絶対パス)
+  # 同梱のサンプルキャラは examples/characters にある
+  dir: "./examples/characters"
+
+manager:
+  # マネージャーセッションの作業ディレクトリ(CLAUDE.md がある場所)。
+  # 必ず自分の環境の絶対パスに書き換えること。
+  # マネージャー用 CLAUDE.md のサンプルは examples/manager/CLAUDE.md を参照。
+  cwd: "/path/to/your/manager-workspace"
+  # モデル指定(null なら Claude Code のデフォルト。例: "sonnet", "opus")
+  # 注: characters/<id>.yaml の llm.model は CLI のエイリアスと一致しない場合が
+  #     あるため、ここでの明示指定を優先する。
+  model: null
+  # 自動実行できる権限モード: acceptEdits(編集自動許可) / bypassPermissions(全許可)
+  # bypassPermissions は全ツールを無確認で実行するため、内容を理解した上で使うこと。
+  permission_mode: "acceptEdits"
+  # セッション(と部下エージェント)がアクセスできる追加ディレクトリ。
+  # <cwd>/.claude/settings.local.json の additionalDirectories は
+  # SDK セッションに反映されないため、ここで明示的に指定する。
+  add_dirs: []
+  # 起動時に前回セッションを復元(resume)するかどうか。
+  # セッションIDは state.json にターン完了ごとに保存され、次回起動時に
+  # 会話履歴ごと復元される。false なら常に新規セッション(記憶リセット)。
+  # 復元に失敗した場合は WARNING ログを残して新規セッションで起動する。
+  resume: true
+  # 思考モード。"adaptive" ならモデルが必要な時だけ思考し、一言応答が速くなる。
+  # "disabled" で思考なし。null なら SDK に渡さない(モデルのデフォルト)。
+  thinking: "adaptive"
+  # MCPサーバー許可リスト。null なら制限なし(claude.ai の全コネクタが注入され
+  # ツール定義が毎ターンのプロンプトを太らせる)。リスト指定で許可したもの以外は
+  # 読み込まれない。要素は次のいずれか:
+  #   - claude.ai コネクタ名: "Slack" "Gmail" "Google Drive" "Google Calendar"
+  #     "Notion" "Linear" "Asana" "Atlassian" "Box" "Canva" "Figma" "HubSpot"
+  #     "Intercom" "freee" "monday.com" (manager.py の対応表参照)
+  #   - URLパターン: "https://mcp.example.com/*"
+  #   - ローカルMCPサーバー名(英数字・ハイフン・アンダースコアのみ)
+  # 空リスト [] なら全ブロック。
+  mcp_allow: []
+  # delta ごとに character.speech.done を待つペーシング。
+  # AITuberKit に patches/ のセッションIDパッチを適用済みなら false(デフォルト)。
+  # パッチ未適用の AITuberKit(素の main/リリース版)を使う場合は true にすると
+  # 音声破棄を防げる(そのぶん発話が逐次待ちになる)。
+  pacing: false
+
+tts_warmup:
+  # AivisSpeech エンジンのウォームアップ(起動時+アイドル明けの発話前)。
+  # 短いダミーテキストの audio_query+synthesis を投げてモデルを温める。
+  # エンジン未起動でも ai-companion-bridge は WARNING ログを残して正常起動する。
+  enabled: true
+  # 最終発話からこの分数を超えたら、次の発話前に温め直す
+  idle_minutes: 10
+  # AivisSpeech(VOICEVOX互換API)のURL
+  url: "http://127.0.0.1:10101"
+
+spontaneous:
+  # 部下エージェント(バックグラウンドタスク)完了時の自発発話を
+  # AITuberKit へ流すかどうか
+  enabled: true

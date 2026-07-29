@@ -1,0 +1,40 @@
+# サンプルキャラプリセット。コピーして <id>.yaml として保存すれば
+# 2人目以降のキャラを追加できる。
+
+id: sample                       # 一意なID(英数字)。ファイル名と合わせる
+name: ナビ                        # 表示名
+persona_file: sample.system.md   # システムプロンプト(口調・性格・応答ルール)
+
+voice:
+  engine: aivisspeech    # voicevox | aivisspeech | style-bert-vits2 | elevenlabs
+  # 話者ID。AivisSpeech / VOICEVOX のエンジンにインストール済みの話者から選ぶ。
+  # 一覧は `curl http://127.0.0.1:10101/speakers` で確認できる。
+  speaker: 0
+  # AivisSpeech / VOICEVOX はスタイルごとに speaker ID が分かれる。
+  # 感情タグ → 話者ID・話速のマッピング。
+  style_map:
+    neutral:   {speaker: 0, speed: 1.0}
+    happy:     {speaker: 0, speed: 1.05}
+    sad:       {speaker: 0, speed: 0.9}
+    surprised: {speaker: 0, speed: 1.1}
+    angry:     {speaker: 0, speed: 1.0}
+
+avatar:
+  type: vrm              # vrm | live2d
+  model: models/sample.vrm
+  emotion_map:
+    neutral: neutral
+    happy: happy
+    sad: sad
+    surprised: surprised
+    angry: angry
+
+llm:
+  # 参考値。実際に ai-companion-bridge が使うモデルは config.yaml の manager.model が優先される
+  model: claude-sonnet-4-5
+  temperature: 0.8
+  max_turns_in_context: 20
+
+memory:
+  namespace: sample          # 記憶を分離。他キャラと共有するなら同じ値にする
+  share_user_profile: true   # 全キャラ共通のユーザープロファイルを参照する

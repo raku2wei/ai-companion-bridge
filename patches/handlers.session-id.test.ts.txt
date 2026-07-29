@@ -1,0 +1,150 @@
+// ai-companion-bridge: 外部連携の発話セッションID修正を検証するテストケース(3件)
+//
+// これは ai-companion-bridge 側で書き下ろしたコードであり、リポジトリルートの
+// MIT License が適用されます。patches/README.md の変更手順(a)(b)(c)を
+// AITuberKit に適用したうえで、以下を
+//   src/__tests__/features/chat/handlers.test.ts
+// の handleReceiveTextFromWsFn に関する describe ブロックの末尾
+// (processAIResponse の describe が始まる直前)に貼り付けてください。
+// 既存のモック定義(settingsStore / homeStore /
+// externalLinkageWebSocketStore / speakCharacter)をそのまま利用します。
+//
+// 実行:  npm test -- handlers
+//
+// 動作確認バージョン: AITuberKit v2.57.0
+
+    it('同一requestIdの連続deltaでは同一の発話セッションIDが使われる', async () => {
+      const mockUpsertMessage = jest.fn()
+      const mockWsManager = {
+        textBlockStarted: false,
+        setTextBlockStarted: jest.fn(),
+      }
+      ;(settingsStore.getState as jest.Mock).mockReturnValue({
+        externalLinkageMode: true,
+      })
+      ;(homeStore.getState as jest.Mock).mockReturnValue({
+        chatLog: [],
+        upsertMessage: mockUpsertMessage,
+      })
+      ;(externalLinkageWebSocketStore.getState as jest.Mock).mockReturnValue({
+        wsManager: mockWsManager,
+        protocolVersion: '2',
+        send: jest.fn(),
+      })
+      ;(speakCharacter as jest.Mock).mockImplementation(() => {})
+
+      const handleReceiveTextFromWs = handleReceiveTextFromWsFn()
+      await handleReceiveTextFromWs(
+        '一文目です。',
+        'assistant',
+        'happy',
+        '',
+        undefined,
+        'req_same_session'
+      )
+      await handleReceiveTextFromWs(
+        '二文目です。',
+        'assistant',
+        'neutral',
+        '',
+        undefined,
+        'req_same_session'
+      )
+
+      expect(speakCharacter).toHaveBeenCalledTimes(2)
+      const firstSessionId = (speakCharacter as jest.Mock).mock.calls[0][0]
+      const secondSessionId = (speakCharacter as jest.Mock).mock.calls[1][0]
+      expect(firstSessionId).toBe(secondSessionId)
+    })
+
+    it('異なるrequestIdや終端後のdeltaでは新しい発話セッションIDが使われる', async () => {
+      const mockUpsertMessage = jest.fn()
+      const mockWsManager = {
+        textBlockStarted: false,
+        setTextBlockStarted: jest.fn(),
+      }
+      ;(settingsStore.getState as jest.Mock).mockReturnValue({
+        externalLinkageMode: true,
+      })
+      ;(homeStore.getState as jest.Mock).mockReturnValue({
+        chatLog: [],
+        upsertMessage: mockUpsertMessage,
+      })
+      ;(externalLinkageWebSocketStore.getState as jest.Mock).mockReturnValue({
+        wsManager: mockWsManager,
+        protocolVersion: '2',
+        send: jest.fn(),
+      })
+      ;(speakCharacter as jest.Mock).mockImplementation(() => {})
+
+      const handleReceiveTextFromWs = handleReceiveTextFromWsFn()
+      await handleReceiveTextFromWs(
+        'リクエストAの文。',
+        'assistant',
+        'neutral',
+        '',
+        undefined,
+        'req_a'
+      )
+      await handleReceiveTextFromWs(
+        'リクエストBの文。',
+        'assistant',
+        'neutral',
+        '',
+        undefined,
+        'req_b'
+      )
+      // req_a を終端し、同じrequestIdで再度deltaを送る（新セッション扱い）
+      await handleReceiveTextFromWs(
+        '',
+        'assistant',
+        'neutral',
+        'end',
+        undefined,
+        'req_a'
+      )
+      await handleReceiveTextFromWs(
+        '終端後の文。',
+        'assistant',
+        'neutral',
+        '',
+        undefined,
+        'req_a'
+      )
+
+      const sessionIds = (speakCharacter as jest.Mock).mock.calls.map(
+        (call) => call[0]
+      )
+      expect(sessionIds).toHaveLength(3)
+      expect(sessionIds[0]).not.toBe(sessionIds[1])
+      expect(sessionIds[0]).not.toBe(sessionIds[2])
+    })
+
+    it('requestIdがないレガシーメッセージは従来どおりメッセージごとに新規セッションIDを発行する', async () => {
+      const mockUpsertMessage = jest.fn()
+      const mockWsManager = {
+        textBlockStarted: false,
+        setTextBlockStarted: jest.fn(),
+      }
+      ;(settingsStore.getState as jest.Mock).mockReturnValue({
+        externalLinkageMode: true,
+      })
+      ;(homeStore.getState as jest.Mock).mockReturnValue({
+        chatLog: [],
+        upsertMessage: mockUpsertMessage,
+      })
+      ;(externalLinkageWebSocketStore.getState as jest.Mock).mockReturnValue({
+        wsManager: mockWsManager,
+      })
+      ;(speakCharacter as jest.Mock).mockImplementation(() => {})
+
+      const handleReceiveTextFromWs = handleReceiveTextFromWsFn()
+      await handleReceiveTextFromWs('一文目。', 'assistant', 'neutral')
+      await handleReceiveTextFromWs('二文目。', 'assistant', 'neutral')
+
+      const sessionIds = (speakCharacter as jest.Mock).mock.calls.map(
+        (call) => call[0]
+      )
+      expect(sessionIds).toHaveLength(2)
+      expect(sessionIds[0]).not.toBe(sessionIds[1])
+    })

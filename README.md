@@ -1,0 +1,293 @@
+# ai-companion-bridge
+
+**日本語**: ai-companion-bridge は、3Dアバター配信ツール [AITuberKit](https://github.com/tegnike/aituber-kit) の「外部連携モード」と、Claude Agent SDK で常駐させた Claude Code セッションを中継する小さな WebSocket ブリッジです。アバターに話しかけると発話がそのまま Claude Code セッションに届き、応答がキャラクターの口調と感情タグ付きでアバターの声として返ってきます。Claude Code セッションをタスクマネージャー(オーケストレーター)として設定しておけば、複数のバックグラウンドエージェントの進捗を声で確認でき、部下エージェントの完了時にはアバターが自分から報告してくれます。
+
+**English**: ai-companion-bridge is a small WebSocket bridge between [AITuberKit](https://github.com/tegnike/aituber-kit)'s "external linkage mode" and a long-lived Claude Code session driven by the Claude Agent SDK. Speak to the avatar and your utterance is routed to the Claude Code session; the reply comes back as the avatar's voice, in your character's tone, with per-sentence emotion tags. If you configure the Claude Code session as a task manager / orchestrator, you can check on background agents by voice, and the avatar will proactively report when a delegated task finishes.
+
+---
+
+## アーキテクチャ
+
+```
+  ┌──────────────────┐  ws://127.0.0.1:8000/ws  ┌─────────────────────┐  Claude Agent SDK  ┌───────────────────┐
+  │   AITuberKit     │ ─ 外部連携プロトコル v2 ─> │ ai-companion-bridge │ ─ ClaudeSDKClient ─> │ Claude Code       │
+  │  (ブラウザ/VRM)  │ <─────────────────────── │      (FastAPI)      │ <────────────────── │ マネージャー      │
+  └──────────────────┘  chat.start/delta/done   └─────────────────────┘  常駐セッション     │ cwd = CLAUDE.md   │
+          │                                                │                               └───────────────────┘
+          │ 音声合成                                        │ ウォームアップ                          │
+          v                                                v                                        v
+  ┌──────────────────┐                          ┌──────────────────┐                    ┌───────────────────┐
+  │ AivisSpeech /    │ <────────────────────────│ /audio_query     │                    │ 部下エージェント   │
+  │ VOICEVOX (TTS)   │                          │ /synthesis       │                    │ (バックグラウンド) │
+  └──────────────────┘                          └──────────────────┘                    └───────────────────┘
+```
+
+```mermaid
+sequenceDiagram
+    participant K as AITuberKit
+    participant B as ai-companion-bridge
+    participant M as Claude Code<br/>マネージャーセッション
+    participant A as 部下エージェント
+
+    K->>B: hello / chat.message {text}
+    B-->>K: ack
+    B->>M: query(text)
+    M-->>B: AssistantMessage (逐次)
+    B-->>K: chat.start
+    B-->>K: chat.delta {text, emotion} × 文の数
+    M-->>B: ResultMessage
+    B-->>K: chat.done
+    Note over M,A: マネージャーが Agent ツールでタスクを委譲
+    A-->>M: TaskNotification (完了)
+    M-->>B: AssistantMessage (自発発話)
+    B-->>K: chat.start / delta / done
+```
+
+## 主な機能
+
+- **文単位ストリーミング**: 応答が届いた端から文に分割し、待ちなしで `chat.delta` として送る。ターン終了を待たないため、最初の一言が早く返る
+- **文ごとの感情タグ**: `[happy]` `[sad]` `[surprised]` `[angry]` `[neutral]` を文ごとに解釈してアバターの表情・声色へ渡す
+- **セッションの記憶維持**: セッションIDを `state.json` に保存し、再起動しても会話履歴ごと復元する
+- **自発発話**: 部下エージェントの完了通知を受けたマネージャーの自発応答を検知して、アバターに喋らせる
+- **TTS ウォームアップ**: AivisSpeech のアイドル明け初回レイテンシを抑えるため、ダミー合成でエンジンを温める
+- **多重接続・二重送信の防御**: 開発モードの React StrictMode 由来の二重接続・重複メッセージをブリッジ側で吸収する
+- **応答高速化オプション**: アダプティブ思考、MCP コネクタの許可リストによるプロンプト削減
+
+## 必要なもの
+
+| 必要なもの | 用途 | 備考 |
+|---|---|---|
+| Python 3.12 以上 | ai-companion-bridge 本体 | |
+| [Claude Code](https://claude.com/claude-code) にログイン済みの環境 | マネージャーセッションの実行 | Claude Agent SDK が認証情報を自動利用する。CLI は SDK に同梱 |
+| [AITuberKit](https://github.com/tegnike/aituber-kit) | アバター表示・音声再生 | v2.57.0 で動作確認。`patches/` の変更手順(1ファイル・3箇所)の適用を推奨 |
+| TTS エンジン | 音声合成 | [AivisSpeech](https://aivis-project.com/) で動作確認。VOICEVOX 互換 API(既定 `127.0.0.1:10101`)を想定 |
+| VRM / Live2D モデル | アバター | AITuberKit 側の設定 |
+
+## セットアップ
+
+### 1. ai-companion-bridge の依存インストール
+
+```bash
+git clone https://github.com/raku2wei/ai-companion-bridge.git
+cd ai-companion-bridge
+python3.12 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+### 2. 設定ファイルを作る
+
+```bash
+cp config.example.yaml config.yaml
+```
+
+`config.yaml` を開き、少なくとも次を自分の環境に合わせて書き換えます。
+
+- `manager.cwd` — マネージャーセッションの作業ディレクトリ(`CLAUDE.md` を置く場所)の絶対パス
+- `character.id` / `character.dir` — 使うキャラプリセット
+
+### 3. マネージャー用の CLAUDE.md を置く
+
+`manager.cwd` に指定したディレクトリへ、`examples/manager/CLAUDE.md` をコピーして
+自分の運用に合わせて書き換えます。
+
+```bash
+mkdir -p /path/to/your/manager-workspace
+cp examples/manager/CLAUDE.md /path/to/your/manager-workspace/CLAUDE.md
+```
+
+タスク管理を使わず、ただの音声会話相手として使う場合は空のディレクトリでも動きます。
+
+### 4. キャラクターを用意する
+
+`examples/characters/sample.yaml` と `sample.system.md` がサンプルです。
+コピーして自分のキャラを作り、`config.yaml` の `character.id` / `character.dir` を合わせます。
+
+- `<id>.yaml` — 話者ID、感情ごとのスタイル、アバターモデル等
+- `<id>.system.md` — 口調・性格・応答ルール(Claude Code のシステムプロンプトに追記される)
+
+### 5. TTS エンジンを起動する
+
+AivisSpeech(または VOICEVOX)を起動し、`config.yaml` の `tts_warmup.url` が
+そのエンジンを指していることを確認します。エンジンが動いていなくても ai-companion-bridge は
+WARNING を残して起動しますが、音声は再生されません。
+
+### 6. AITuberKit を用意する
+
+```bash
+git clone https://github.com/tegnike/aituber-kit.git
+cd aituber-kit
+git checkout -b local/external-linkage-session-fix v2.57.0
+npm install
+```
+
+続いて、[`patches/README.md`](patches/README.md) の変更手順(1ファイル・3箇所)を
+適用します。この修正がないと、1回の応答のうち最後の1文しか読み上げられません。
+
+`.env` を作成し、外部連携モードを有効にします。
+
+```bash
+cp .env.example .env
+```
+
+```
+NEXT_PUBLIC_EXTERNAL_LINKAGE_MODE="true"
+NEXT_PUBLIC_EXTERNAL_LINKAGE_URL="ws://localhost:8000/ws"
+```
+
+> **注意**: AITuberKit の設定はブラウザの localStorage に永続化されるため、`.env` は
+> 「初期値」にしか効きません。一度起動したことがあるブラウザでは、設定画面(AI設定)から
+> 外部連携モードを ON にするか、localStorage をクリアしてください。
+
+AITuberKit を改変したくない場合(および商用利用の予定がある場合)は、変更手順を
+適用せず、`config.yaml` で `manager.pacing: true` にしてください
+(詳細は [`patches/README.md`](patches/README.md))。
+
+### 7. 起動する
+
+```bash
+# ターミナル1: ai-companion-bridge
+cd ai-companion-bridge
+.venv/bin/python main.py
+
+# ターミナル2: AITuberKit
+cd aituber-kit
+npm run dev
+```
+
+`ai-companion-bridge 起動完了: ws://127.0.0.1:8000/ws (キャラ: ナビ)` と出れば OK。
+死活確認は `curl http://127.0.0.1:8000/health`。
+
+http://localhost:3000 を開き、チャット欄またはマイクで話しかけます。
+
+### AITuberKit なしでの動作確認
+
+ai-companion-bridge を起動した状態で:
+
+```bash
+.venv/bin/python tests/test_roundtrip.py
+.venv/bin/python tests/test_roundtrip.py --text "おはよう"
+```
+
+`=== 往復テスト成功 ===` と応答文・感情タグが表示されれば OK です。
+
+## 設定リファレンス(`config.yaml`)
+
+### `server`
+
+| キー | 既定値 | 説明 |
+|---|---|---|
+| `host` | `"127.0.0.1"` | 待ち受けアドレス。環境によっては `0.0.0.0` バインドがファイアウォールにブロックされる |
+| `port` | `8000` | 待ち受けポート |
+| `ws_path` | `"/ws"` | WebSocket のパス。AITuberKit の `NEXT_PUBLIC_EXTERNAL_LINKAGE_URL` と合わせる |
+
+### `character`
+
+| キー | 既定値 | 説明 |
+|---|---|---|
+| `id` | `"sample"` | 使うキャラID。`<dir>/<id>.yaml` と `<dir>/<id>.system.md` を読み込む |
+| `dir` | `"./characters"` | キャラ定義ディレクトリ(config.yaml からの相対、または絶対パス) |
+
+### `manager`
+
+| キー | 既定値 | 説明 |
+|---|---|---|
+| `cwd` | (要設定) | マネージャーセッションの作業ディレクトリ。`CLAUDE.md` を置く場所 |
+| `model` | `null` | モデル指定。`null` なら Claude Code のデフォルト |
+| `permission_mode` | `"acceptEdits"` | `acceptEdits`(編集自動許可)/ `bypassPermissions`(全許可) |
+| `add_dirs` | `[]` | セッションがアクセスできる追加ディレクトリ |
+| `resume` | `true` | 起動時に `state.json` のセッションIDから会話履歴を復元する |
+| `thinking` | `"adaptive"` | `"adaptive"`(必要時のみ思考)/ `"disabled"` / `null`(未指定) |
+| `mcp_allow` | `[]` | MCP サーバー許可リスト。`null` で制限なし。コネクタ名 / URL パターン / ローカルサーバー名 |
+| `pacing` | `false` | delta ごとに `character.speech.done` を待つ。パッチ未適用の AITuberKit 用 |
+
+### `tts_warmup`
+
+| キー | 既定値 | 説明 |
+|---|---|---|
+| `enabled` | `true` | ウォームアップの有効化 |
+| `idle_minutes` | `10` | 最終発話からこの分数を超えたら次の発話前に温め直す |
+| `url` | `"http://127.0.0.1:10101"` | VOICEVOX 互換 API の URL |
+
+### `spontaneous`
+
+| キー | 既定値 | 説明 |
+|---|---|---|
+| `enabled` | `true` | 部下エージェント完了時の自発発話を AITuberKit へ流すか |
+
+## リポジトリ構成
+
+| パス | 役割 |
+|---|---|
+| `main.py` | 起動エントリポイント |
+| `config.example.yaml` | 設定サンプル(コピーして `config.yaml` を作る) |
+| `core_bridge/server.py` | FastAPI + WebSocket サーバー(`/ws`, `/health`) |
+| `core_bridge/protocol.py` | AITuberKit 外部連携プロトコル v2 のイベント生成 |
+| `core_bridge/manager.py` | Claude Agent SDK 常駐セッション・応答ルーティング・自発発話 |
+| `core_bridge/persona.py` | キャラプリセットの読み込み |
+| `core_bridge/emotion.py` | 感情タグのパースと文分割 |
+| `core_bridge/tts_warmup.py` | AivisSpeech ウォームアップ |
+| `core_bridge/config.py` | 設定ファイル読み込み |
+| `tests/` | AITuberKit を模した WebSocket 結合テストクライアント群 |
+| `examples/manager/CLAUDE.md` | マネージャー役割定義のサンプル |
+| `examples/characters/` | サンプルキャラ(`sample.yaml` / `sample.system.md`) |
+| `patches/README.md` | AITuberKit への変更手順(1ファイル・3箇所)とペーシングモードの説明 |
+| `patches/handlers.session-id.test.ts.txt` | 上記変更を検証する Jest テストケース(貼り付け用) |
+
+注: 実装上の Python パッケージ名は歴史的経緯で `core_bridge` です(`import core_bridge`)。
+
+## セッションの記憶維持(resume)
+
+ai-companion-bridge を再起動しても、マネージャーセッションの会話履歴が引き継がれます。
+
+1. セッションIDを SDK の system init メッセージおよび `ResultMessage` から捕捉する
+2. ターン完了ごとに `state.json` へ保存する
+3. 次回起動時に `ClaudeAgentOptions.resume` へ渡し、会話履歴ごと復元する
+4. 復元に失敗した場合は WARNING を残して新規セッションにフォールバックする
+
+```bash
+curl http://127.0.0.1:8000/health
+# {"status":"ok","character":"sample","session_id":"361548cb","resumed":true}
+```
+
+記憶をリセットしたいときは `state.json` を削除して再起動するか、
+`manager.resume: false` にします。
+
+制約:
+
+- 復元されるのはマネージャー本人の会話履歴のみ。旧プロセスで起動していた部下エージェントの実行状態は復元されません
+- Claude Code の auto-memory はこの仕組みとは独立に働くため、`resume: false` でも記憶が残ることがあります
+
+## テスト
+
+すべて「ai-companion-bridge を起動した状態で実行する」結合テストです(pytest ではなく単体スクリプト)。
+
+```bash
+.venv/bin/python tests/test_roundtrip.py            # 往復とレイテンシ計測
+.venv/bin/python tests/test_bridge_fixes.py         # 多重接続防御・重複排除
+.venv/bin/python tests/test_streaming_sentences.py  # 文単位ストリーミング(pacing: false)
+.venv/bin/python tests/test_streaming_pacing.py     # ペーシング(pacing: true で起動)
+```
+
+## トラブルシューティング
+
+- **接続できない / タイムアウトする**: 環境によってはファイアウォールが `0.0.0.0` バインドの Python への着信をブロックします。`server.host` は `127.0.0.1` のままにするか、OS のファイアウォール設定で許可してください
+- **ポート 8000 が使用中**: `lsof -nP -i :8000` で確認して既存プロセスを停止
+- **最後の1文しか読み上げられない**: AITuberKit に変更手順が適用されていません。`patches/README.md` を参照するか `manager.pacing: true` にしてください
+- **応答が遅い**: マネージャーの1ターンがそのままレイテンシになります。`manager.model` に軽いモデルを指定すると短縮できます
+- **複数タブで不安定**: 「最後の接続のみ有効」の防御により、複数タブで開くと接続を奪い合います。1タブに限定してください
+
+## 既知の制限
+
+- AITuberKit が未接続の間に発生した自発発話は破棄されます(再接続時の再送は未実装)
+- AITuberKit は 1 タブでのみ利用してください
+- 応答キャンセル(`control.cancel` → `client.interrupt()`)は未実装です
+- 長期記憶(ベクタ検索等)やキャラ切替 API は未実装です
+
+## ライセンスと免責
+
+- **本リポジトリのすべてのファイルは [MIT License](LICENSE) です**(Copyright (c) 2026 raku2wei)。`patches/` を含め、他ライセンスのコードは一切含んでいません。
+- **これは個人プロジェクトです。** サポート・不具合対応・後方互換性の保証はありません。設定形式やプロトコルの扱いは予告なく変更されることがあります。自己責任でご利用ください。
+- **AITuberKit 本体は別プロジェクトであり、ライセンス条件も別です。** AITuberKit は v2.0.0 以降、非商用利用(個人利用・教育目的・非営利目的)のみ無償で、商用利用には別途有償ライセンスが必要です。利用・改変の前に必ず[本家のライセンス](https://github.com/tegnike/aituber-kit/blob/main/LICENSE)と[ライセンス解説](https://docs.aituberkit.com/guide/license.html)をご自身で確認してください。
+- **[`patches/README.md`](patches/README.md) の変更手順は非商用利用の範囲でのみ実施してください。** AITuberKit の商用ライセンスは本家 main ブランチのコードにのみ適用されるため、変更を加えた AITuberKit は商用ライセンスの適用範囲外になります。商用利用の予定がある場合は AITuberKit を無改造のまま使い、`manager.pacing: true`(ペーシングモード)を選択してください。
+- AivisSpeech / VOICEVOX などの音声合成エンジン、および音声モデル・キャラクターの利用規約も各配布元でご確認ください。
+- `manager.permission_mode` に `bypassPermissions` を指定すると、Claude Code がすべてのツールを確認なしで実行します。何が起きるか理解した上で使用してください。

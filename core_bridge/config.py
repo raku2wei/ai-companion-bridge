@@ -1,0 +1,122 @@
+"""config.yaml の読み込み。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+
+@dataclass
+class ServerConfig:
+    host: str = "0.0.0.0"
+    port: int = 8000
+    ws_path: str = "/ws"
+
+
+@dataclass
+class CharacterConfig:
+    id: str = "sample"
+    dir: Path = Path("./characters")
+
+
+@dataclass
+class ManagerConfig:
+    # マネージャーセッションの作業ディレクトリ(CLAUDE.md がある場所)。
+    # config.yaml の manager.cwd で必ず環境に合わせて指定すること。
+    cwd: Path = Path(".")
+    model: str | None = None
+    permission_mode: str = "acceptEdits"
+    # セッションがアクセスできる追加ディレクトリ。settings.local.json の
+    # additionalDirectories は SDK セッションに反映されないため、ここで明示する。
+    add_dirs: list[str] = field(default_factory=list)
+    # 起動時に state.json のセッションIDから会話履歴を復元するかどうか。
+    # False なら常に新規セッション(記憶リセット)。
+    resume: bool = True
+    # 思考モード。"adaptive"(モデルが必要時のみ思考) / "disabled"(思考なし)。
+    # None なら SDK に渡さない(従来どおりモデルのデフォルト)。
+    thinking: str | None = None
+    # MCPサーバーの許可リスト。None なら制限なし(従来どおり全コネクタ注入)。
+    # 空リストなら全ブロック。要素は claude.ai コネクタ名("Slack" 等、
+    # manager.py の対応表参照)/ URLパターン("https://..." を含む文字列)/
+    # ローカルMCPサーバー名。
+    mcp_allow: list[str] | None = None
+    # delta ごとに character.speech.done を待つペーシングを行うかどうか。
+    # セッションIDパッチ(local/external-linkage-session-fix)適用済みの
+    # AITuberKit では不要のため False が新デフォルト。パッチ未適用の
+    # AITuberKit に戻す場合の保険として True にできる。
+    pacing: bool = False
+
+
+@dataclass
+class TtsWarmupConfig:
+    # AivisSpeech エンジンのウォームアップ(起動時+アイドル明けの発話前)
+    enabled: bool = True
+    # 最終発話からこの分数を超えて経過していたら、次の発話前に温め直す
+    idle_minutes: float = 10.0
+    # AivisSpeech エンジン(VOICEVOX互換API)のURL
+    url: str = "http://127.0.0.1:10101"
+    # ウォームアップに使う短いダミーテキスト(結果は捨てる)
+    text: str = "ん"
+
+
+@dataclass
+class AppConfig:
+    server: ServerConfig = field(default_factory=ServerConfig)
+    character: CharacterConfig = field(default_factory=CharacterConfig)
+    manager: ManagerConfig = field(default_factory=ManagerConfig)
+    tts_warmup: TtsWarmupConfig = field(default_factory=TtsWarmupConfig)
+    spontaneous_enabled: bool = True
+    # マネージャーセッションIDの永続化先(config.yaml と同じディレクトリ)
+    state_path: Path = Path("state.json")
+
+
+def load_config(path: Path) -> AppConfig:
+    """config.yaml を読み込む。相対パスは config.yaml の位置を基準に解決する。"""
+    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    base = path.parent
+
+    def _resolve(p: str) -> Path:
+        pp = Path(p).expanduser()
+        return pp if pp.is_absolute() else (base / pp).resolve()
+
+    server_raw = raw.get("server") or {}
+    character_raw = raw.get("character") or {}
+    manager_raw = raw.get("manager") or {}
+    tts_warmup_raw = raw.get("tts_warmup") or {}
+    spontaneous_raw = raw.get("spontaneous") or {}
+
+    return AppConfig(
+        server=ServerConfig(
+            host=server_raw.get("host", "0.0.0.0"),
+            port=int(server_raw.get("port", 8000)),
+            ws_path=server_raw.get("ws_path", "/ws"),
+        ),
+        character=CharacterConfig(
+            id=character_raw.get("id", "sample"),
+            dir=_resolve(character_raw.get("dir", "./characters")),
+        ),
+        manager=ManagerConfig(
+            cwd=_resolve(manager_raw.get("cwd", ".")),
+            model=manager_raw.get("model"),
+            permission_mode=manager_raw.get("permission_mode", "acceptEdits"),
+            add_dirs=[str(_resolve(d)) for d in manager_raw.get("add_dirs", [])],
+            resume=bool(manager_raw.get("resume", True)),
+            thinking=manager_raw.get("thinking"),
+            mcp_allow=(
+                [str(x) for x in manager_raw["mcp_allow"]]
+                if manager_raw.get("mcp_allow") is not None
+                else None
+            ),
+            pacing=bool(manager_raw.get("pacing", False)),
+        ),
+        tts_warmup=TtsWarmupConfig(
+            enabled=bool(tts_warmup_raw.get("enabled", True)),
+            idle_minutes=float(tts_warmup_raw.get("idle_minutes", 10.0)),
+            url=str(tts_warmup_raw.get("url", "http://127.0.0.1:10101")),
+            text=str(tts_warmup_raw.get("text", "ん")),
+        ),
+        spontaneous_enabled=bool(spontaneous_raw.get("enabled", True)),
+        state_path=_resolve(raw.get("state_path", "state.json")),
+    )
