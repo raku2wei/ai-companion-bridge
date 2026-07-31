@@ -46,7 +46,7 @@ sequenceDiagram
 ## 主な機能
 
 - **文単位ストリーミング**: 応答が届いた端から文に分割し、待ちなしで `chat.delta` として送る。ターン終了を待たないため、最初の一言が早く返る
-- **文ごとの感情タグ**: `[happy]` `[sad]` `[surprised]` `[angry]` `[neutral]` を文ごとに解釈してアバターの表情・声色へ渡す
+- **文ごとの感情タグ**: `[happy]` `[sad]` `[surprised]` `[angry]` `[relaxed]` `[neutral]` を文ごとに解釈してアバターの表情・声色へ渡す(同梱サンプルは `relaxed` を除く5種で運用)
 - **セッションの記憶維持**: セッションIDを `state.json` に保存し、再起動しても会話履歴ごと復元する
 - **自発発話**: 部下エージェントの完了通知を受けたマネージャーの自発応答を検知して、アバターに喋らせる
 - **TTS ウォームアップ**: AivisSpeech のアイドル明け初回レイテンシを抑えるため、ダミー合成でエンジンを温める
@@ -154,7 +154,7 @@ cd aituber-kit
 npm run dev
 ```
 
-`ai-companion-bridge 起動完了: ws://127.0.0.1:8000/ws (キャラ: ナビ)` と出れば OK。
+`ai-companion-bridge 起動完了: ws://127.0.0.1:8000/ws (キャラ: ナビ)` と出れば OK(`ナビ` はサンプルキャラ `sample` の表示名 `name`。自分のキャラに差し替えればその名前が出ます)。
 死活確認は `curl http://127.0.0.1:8000/health`。
 
 http://localhost:3000 を開き、チャット欄またはマイクで話しかけます。
@@ -172,37 +172,39 @@ ai-companion-bridge を起動した状態で:
 
 ## 設定リファレンス(`config.yaml`)
 
+各表の「サンプル値」列は同梱の `config.example.yaml` に書かれている値です。キーを省略したときにコードが使う既定値がこれと異なる場合は、説明欄に「コード既定値」として明記しています。
+
 ### `server`
 
-| キー | 既定値 | 説明 |
+| キー | サンプル値 | 説明 |
 |---|---|---|
-| `host` | `"127.0.0.1"` | 待ち受けアドレス。環境によっては `0.0.0.0` バインドがファイアウォールにブロックされる |
+| `host` | `"127.0.0.1"` | 待ち受けアドレス(コード既定値は `"0.0.0.0"`)。環境によってはファイアウォールで `0.0.0.0` バインドがブロックされる |
 | `port` | `8000` | 待ち受けポート |
 | `ws_path` | `"/ws"` | WebSocket のパス。AITuberKit の `NEXT_PUBLIC_EXTERNAL_LINKAGE_URL` と合わせる |
 
 ### `character`
 
-| キー | 既定値 | 説明 |
+| キー | サンプル値 | 説明 |
 |---|---|---|
 | `id` | `"sample"` | 使うキャラID。`<dir>/<id>.yaml` と `<dir>/<id>.system.md` を読み込む |
-| `dir` | `"./characters"` | キャラ定義ディレクトリ(config.yaml からの相対、または絶対パス) |
+| `dir` | `"./examples/characters"` | キャラ定義ディレクトリ(config.yaml からの相対、または絶対パス)。コード既定値は `"./characters"` |
 
 ### `manager`
 
-| キー | 既定値 | 説明 |
+| キー | サンプル値 | 説明 |
 |---|---|---|
 | `cwd` | (要設定) | マネージャーセッションの作業ディレクトリ。`CLAUDE.md` を置く場所 |
 | `model` | `null` | モデル指定。`null` なら Claude Code のデフォルト |
 | `permission_mode` | `"acceptEdits"` | `acceptEdits`(編集自動許可)/ `bypassPermissions`(全許可) |
 | `add_dirs` | `[]` | セッションがアクセスできる追加ディレクトリ |
 | `resume` | `true` | 起動時に `state.json` のセッションIDから会話履歴を復元する |
-| `thinking` | `"adaptive"` | `"adaptive"`(必要時のみ思考)/ `"disabled"` / `null`(未指定) |
-| `mcp_allow` | `[]` | MCP サーバー許可リスト。`null` で制限なし。コネクタ名 / URL パターン / ローカルサーバー名 |
+| `thinking` | `"adaptive"` | `"adaptive"`(必要時のみ思考)/ `"disabled"` / `null`(未指定)。コード既定値は `null` |
+| `mcp_allow` | `[]` | MCP サーバー許可リスト。`null` で制限なし(コード既定値も `null`)。コネクタ名 / URL パターン / ローカルサーバー名 |
 | `pacing` | `false` | delta ごとに `character.speech.done` を待つ。パッチ未適用の AITuberKit 用 |
 
 ### `tts_warmup`
 
-| キー | 既定値 | 説明 |
+| キー | サンプル値 | 説明 |
 |---|---|---|
 | `enabled` | `true` | ウォームアップの有効化 |
 | `idle_minutes` | `10` | 最終発話からこの分数を超えたら次の発話前に温め直す |
@@ -210,7 +212,7 @@ ai-companion-bridge を起動した状態で:
 
 ### `spontaneous`
 
-| キー | 既定値 | 説明 |
+| キー | サンプル値 | 説明 |
 |---|---|---|
 | `enabled` | `true` | 部下エージェント完了時の自発発話を AITuberKit へ流すか |
 
@@ -272,7 +274,7 @@ curl http://127.0.0.1:8000/health
 
 - **接続できない / タイムアウトする**: 環境によってはファイアウォールが `0.0.0.0` バインドの Python への着信をブロックします。`server.host` は `127.0.0.1` のままにするか、OS のファイアウォール設定で許可してください
 - **ポート 8000 が使用中**: `lsof -nP -i :8000` で確認して既存プロセスを停止
-- **最後の1文しか読み上げられない**: AITuberKit に変更手順が適用されていません。`patches/README.md` を参照するか `manager.pacing: true` にしてください
+- **最後の1文しか読み上げられない**: AITuberKit に変更が適用されていません。`patches/README.md` を参照するか `manager.pacing: true` にしてください
 - **応答が遅い**: マネージャーの1ターンがそのままレイテンシになります。`manager.model` に軽いモデルを指定すると短縮できます
 - **複数タブで不安定**: 「最後の接続のみ有効」の防御により、複数タブで開くと接続を奪い合います。1タブに限定してください
 
@@ -281,13 +283,13 @@ curl http://127.0.0.1:8000/health
 - AITuberKit が未接続の間に発生した自発発話は破棄されます(再接続時の再送は未実装)
 - AITuberKit は 1 タブでのみ利用してください
 - 応答キャンセル(`control.cancel` → `client.interrupt()`)は未実装です
-- 長期記憶(ベクタ検索等)やキャラ切替 API は未実装です
+- 長期記憶(ベクトル検索等)やキャラ切替 API は未実装です
 
 ## ライセンスと免責
 
 - **本リポジトリのすべてのファイルは [MIT License](LICENSE) です**(Copyright (c) 2026 raku2wei)。`patches/` を含め、他ライセンスのコードは一切含んでいません。
 - **これは個人プロジェクトです。** サポート・不具合対応・後方互換性の保証はありません。設定形式やプロトコルの扱いは予告なく変更されることがあります。自己責任でご利用ください。
-- **AITuberKit 本体は別プロジェクトであり、ライセンス条件も別です。** AITuberKit は v2.0.0 以降、非商用利用(個人利用・教育目的・非営利目的)のみ無償で、商用利用には別途有償ライセンスが必要です。利用・改変の前に必ず[本家のライセンス](https://github.com/tegnike/aituber-kit/blob/main/LICENSE)と[ライセンス解説](https://docs.aituberkit.com/guide/license.html)をご自身で確認してください。
+- **AITuberKit 本体は別プロジェクトであり、ライセンス条件も別です。** AITuberKit は v2.0.0 以降、非商用利用(個人利用・教育目的・非営利目的)のみ無償で、商用利用には別途有償ライセンスが必要です。利用・改変の前に必ず[本家のライセンス](https://github.com/tegnike/aituber-kit/blob/main/LICENSE)と[ライセンス解説](https://docs.aituberkit.com/guide/license)をご自身で確認してください。
 - **[`patches/README.md`](patches/README.md) の変更手順は非商用利用の範囲でのみ実施してください。** AITuberKit の商用ライセンスは本家 main ブランチのコードにのみ適用されるため、変更を加えた AITuberKit は商用ライセンスの適用範囲外になります。商用利用の予定がある場合は AITuberKit を無改造のまま使い、`manager.pacing: true`(ペーシングモード)を選択してください。
 - AivisSpeech / VOICEVOX などの音声合成エンジン、および音声モデル・キャラクターの利用規約も各配布元でご確認ください。
 - `manager.permission_mode` に `bypassPermissions` を指定すると、Claude Code がすべてのツールを確認なしで実行します。何が起きるか理解した上で使用してください。

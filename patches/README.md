@@ -219,7 +219,7 @@ manager:
 本ディレクトリの文章および掲載しているコードは ai-companion-bridge の著作物であり、
 リポジトリルートの MIT License が適用されます。ただし AITuberKit 本体の利用条件は
 別であり、**利用者ご自身で[本家のライセンス](https://github.com/tegnike/aituber-kit/blob/main/LICENSE)
-および[ライセンス解説](https://docs.aituberkit.com/guide/license.html)を必ず確認してください**。
+および[ライセンス解説](https://docs.aituberkit.com/guide/license)を必ず確認してください**。
 
 ## 本家への取り込みについて
 
