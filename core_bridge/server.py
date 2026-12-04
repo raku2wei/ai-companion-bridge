@@ -120,7 +120,28 @@ def create_app(config: AppConfig) -> FastAPI:
             "character": persona.id,
             "session_id": (manager.session_id or "")[:8] or None,
             "resumed": manager.resumed,
+            # 毎晩の入れ替え(config.yaml の daily_rotation)。無効時は null
+            "daily_rotation": (
+                manager.rotation_status()
+                if config.daily_rotation.enabled
+                else None
+            ),
         }
+
+    @app.post("/rotate")
+    async def rotate() -> dict[str, Any]:
+        """セッションの入れ替えを予約する(curl -X POST http://127.0.0.1:8000/rotate)。
+
+        マネージャーが退勤の挨拶を受けて引き継ぎメモを更新したあとに叩く想定。
+        すぐには切り替えず、実行中のターン(この curl を叩いているマネージャーの
+        応答)が終わり、部下タスクもなくなってから切り替える。ブリッジの
+        プロセスは止まらず、Claude Code のセッションだけが新しくなる。
+        daily_rotation が無効でも予約は受け付け、判定ループがなければその場で
+        手すき待ちのタスクを起動する。
+        """
+        result = manager.request_rotation(reason="POST /rotate")
+        manager.ensure_rotation_worker()
+        return result
 
     @app.websocket(config.server.ws_path)
     async def ws_endpoint(ws: WebSocket) -> None:

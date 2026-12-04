@@ -81,6 +81,41 @@ tts_warmup:
   # AivisSpeech(VOICEVOX互換API)のURL
   url: "http://127.0.0.1:10101"
 
+daily_rotation:
+  # 毎晩のセッションの入れ替え。業務の終わりにマネージャーへ引き継ぎメモを
+  # 書かせてから新しいセッションへ切り替え、翌朝を小さいセッションで迎える。
+  # 切り替えるのは Claude Code のセッションだけで、ブリッジのプロセスと
+  # AITuberKit との接続はそのまま。
+  # きっかけ(どれも「今のセッションが直近の営業日の evening_start より前に
+  # 始まっている」ときだけ動く。再起動しても二重には切り替わらない):
+  #   1. 退勤の挨拶: マネージャーが引き継ぎメモを更新して POST /rotate を叩く
+  #   2. evening_start 以降に idle_minutes 無操作 → 引き継ぎの注記 → 応答後に切り替え
+  #   3. 朝の保険: 翌営業日、手すきになった時点で切り替え(引き継ぎメモが古ければ見送り)
+  # 会話中(ターン進行中)・部下タスク実行中は待つ。
+  # false でも POST /rotate の予約だけは受け付ける(2・3 が動かない)。
+  enabled: false
+  # 営業日(ISO の曜日番号。1=月 … 7=日)
+  business_days: [1, 2, 3, 4, 5]
+  timezone: "Asia/Tokyo"
+  # この時刻より後を「業務終了の可能性がある時間帯」とみなす
+  evening_start: "18:00"
+  # evening_start 以降、この分数だけ会話も部下の作業もなければ退勤とみなす。
+  # プロンプトキャッシュの有効期限(1時間)より短くしておくと、引き継ぎの応答が
+  # キャッシュの作り直しにならない
+  idle_minutes: 40
+  # 判定間隔(秒)
+  check_seconds: 60
+  # 直近の文脈(トークン)がこれ未満なら切り替えない(効果が小さく記憶を失うだけのため)
+  min_context_tokens: 100000
+  # 朝の保険を使うか
+  morning_fallback: true
+  # 引き継ぎメモ(manager.cwd からの相対パス、または絶対パス)。
+  # 朝の保険は、これが最後の会話より handoff_max_lag_hours 以上古ければ見送る
+  handoff_path: "notes/handoff.md"
+  handoff_max_lag_hours: 3
+  # handoff_note: "..."     # 無操作時に送る引き継ぎの注記({handoff_path} が置き換わる)
+  # startup_prompt: "..."   # 新しいセッションへ最初に送る指示
+
 spontaneous:
   # 部下エージェント(バックグラウンドタスク)完了時の自発発話を
   # AITuberKit へ流すかどうか

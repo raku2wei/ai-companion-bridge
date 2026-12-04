@@ -212,6 +212,25 @@ ai-companion-bridge を起動した状態で:
 | `idle_minutes` | `10` | 最終発話からこの分数を超えたら次の発話前に温め直す |
 | `url` | `"http://127.0.0.1:10101"` | VOICEVOX 互換 API の URL |
 
+### `daily_rotation`
+
+毎晩のセッションの入れ替え(→「毎晩の入れ替え」)。セクションごと省略すると無効です。
+
+| キー | サンプル値 | 説明 |
+|---|---|---|
+| `enabled` | `false` | 夕方の無操作・朝の保険による自動の入れ替え。`false` でも `POST /rotate` の予約は受け付ける |
+| `business_days` | `[1, 2, 3, 4, 5]` | 営業日(ISO の曜日番号。1=月 … 7=日) |
+| `timezone` | `"Asia/Tokyo"` | 判定に使うタイムゾーン |
+| `evening_start` | `"18:00"` | これより後を「業務終了の可能性がある時間帯」とみなす |
+| `idle_minutes` | `40` | `evening_start` 以降、この分数だけ会話も部下の作業もなければ引き継ぎを頼む |
+| `check_seconds` | `60` | 判定間隔(秒) |
+| `min_context_tokens` | `100000` | 直近の文脈がこれ未満なら自動では切り替えない |
+| `morning_fallback` | `true` | 夜に切り替わらなかった日、翌営業日の手すきな時点で切り替える |
+| `handoff_path` | `"notes/handoff.md"` | 引き継ぎメモ(`manager.cwd` からの相対、または絶対パス) |
+| `handoff_max_lag_hours` | `3` | 朝の保険は、引き継ぎメモが最後の会話よりこの時間以上古ければ見送る |
+| `handoff_note` | (省略) | 無操作時に送る引き継ぎの注記。`{handoff_path}` が置き換わる |
+| `startup_prompt` | (省略) | 新しいセッションへ最初に送る指示 |
+
 ### `spontaneous`
 
 | キー | サンプル値 | 説明 |
@@ -224,14 +243,15 @@ ai-companion-bridge を起動した状態で:
 |---|---|
 | `main.py` | 起動エントリポイント |
 | `config.example.yaml` | 設定サンプル(コピーして `config.yaml` を作る) |
-| `core_bridge/server.py` | FastAPI + WebSocket サーバー(`/ws`, `/health`) |
+| `core_bridge/server.py` | FastAPI + WebSocket サーバー(`/ws`, `/health`, `POST /rotate`) |
 | `core_bridge/protocol.py` | AITuberKit 外部連携プロトコル v2 のイベント生成 |
-| `core_bridge/manager.py` | Claude Agent SDK 常駐セッション・応答ルーティング・自発発話 |
+| `core_bridge/manager.py` | Claude Agent SDK 常駐セッション・応答ルーティング・自発発話・現在時刻の前置・毎晩の入れ替え |
+| `core_bridge/rotation.py` | 入れ替えの判定材料(履歴ファイルの開始時刻・文脈の大きさ)の読み取り |
 | `core_bridge/persona.py` | キャラプリセットの読み込み |
 | `core_bridge/emotion.py` | 感情タグのパースと文分割 |
 | `core_bridge/tts_warmup.py` | AivisSpeech ウォームアップ |
 | `core_bridge/config.py` | 設定ファイル読み込み |
-| `tests/` | AITuberKit を模した WebSocket 結合テストクライアント群 |
+| `tests/` | AITuberKit を模した WebSocket 結合テストクライアント群と、起動不要の単体テスト(`*_unit.py`) |
 | `examples/manager/CLAUDE.md` | マネージャー役割定義のサンプル |
 | `examples/characters/` | サンプルキャラ(`sample.yaml` / `sample.system.md`) |
 | `patches/README.md` | AITuberKit への変更手順(1ファイル・3箇所)とペーシングモードの説明 |
@@ -275,6 +295,50 @@ Claude Code には時計がありません。会話が長く続くと、マネ�
 - `manager.inject_current_time: false` で付けません
 - マネージャー側の `CLAUDE.md` に「時刻はこの行を使う。無ければ `date` を引く。体感で言わない」と書いておくと効きます(`examples/manager/CLAUDE.md` に例があります)
 
+## 毎晩の入れ替え(`daily_rotation` と `POST /rotate`)
+
+マネージャーのセッションを何日も続けると、文脈が大きくなります。翌朝の最初のやり取りでは、その大きな文脈を読み直すことになります(プロンプトキャッシュの有効期限は1時間)。そこで業務の終わりにマネージャーへ引き継ぎメモを書かせ、新しいセッションへ切り替えて、翌朝を小さいセッションで迎えます。
+
+切り替えるのは Claude Code のセッションだけです。ブリッジのプロセスと AITuberKit との接続はそのまま残ります。
+
+### 切り替えのきっかけ
+
+1. **退勤の挨拶**: ユーザーの「お疲れさま」を受けたマネージャーが、引き継ぎメモ(`handoff_path`)を更新してから `POST /rotate` を叩きます(手順は `examples/manager/CLAUDE.md` の「退勤時の引き継ぎ」)。ブリッジは予約だけ受け付け、そのターンが終わってから切り替えます。すぐ切り替えると、curl を実行中の Claude Code を落としてマネージャーの応答が消えるためです
+2. **夕方以降の無操作**: `evening_start` 以降に `idle_minutes` 分、会話も部下の作業もなければ、引き継ぎを頼む注記(`handoff_note`)を送り、その応答が終わったら切り替えます
+3. **朝の保険**: 前の晩に切り替わらなかったら、翌営業日に手すきになった時点で切り替えます。引き継ぎメモが最後の会話より `handoff_max_lag_hours` 以上古いか見つからなければ見送ります(`/health` の `daily_rotation.last_skip`)
+
+2 と 3 は `enabled: true` のときだけ動き、「今のセッションが直近の営業日の `evening_start` より前に始まっている」ときに限ります。判定はセッションの開始時刻で行うため、ブリッジを再起動しても二重には切り替わりません。直近の文脈が `min_context_tokens` 未満なら切り替えません。
+
+どのきっかけでも、会話中(ターン進行中)と部下タスクの実行中は待ちます。部下タスクは Claude Code のプロセスの中で動いているため、切り替えると一緒に止まってしまうからです。
+
+### 切り替えの中身
+
+`ManagerSession.rotate_session()` が次を行います。
+
+1. 受信ループを止め、旧セッションのクライアントを切断する
+2. `state.json` を `state.json.bak-YYYYMMDD-HHMMSS` へ退避する
+3. 新しいセッションを始め、`startup_prompt`(既定は「CLAUDE.md の『セッション開始時にやること』を実行すること」)を送る。応答は自発発話として読み上げられる
+4. 新しいセッションの開始に失敗したら、`state.json` を戻して旧セッションへ resume する
+
+判定材料はローカルの履歴ファイル(`~/.claude/projects/<cwd を変換した名前>/<セッションID>.jsonl`)の開始時刻・末尾の usage・更新時刻だけで、判定のためにマネージャーへターンを回すことはありません(`core_bridge/rotation.py`)。
+
+### 使い方
+
+```bash
+curl -s -X POST http://127.0.0.1:8000/rotate        # 手動で予約(ターン終了後に切り替え)
+curl -s http://127.0.0.1:8000/health                # daily_rotation に状態が出る(無効時は null)
+```
+
+マネージャー側の `CLAUDE.md` には、少なくとも次の2つを書いておきます(`examples/manager/CLAUDE.md` に例があります)。
+
+- 「セッション開始時にやること」: 引き継ぎメモとタスク台帳を読む
+- 「退勤時の引き継ぎ」: 引き継ぎメモを現況に書き換えてから `POST /rotate`
+
+注意:
+
+- 切り替えた時点で、マネージャーは前のセッションの会話を覚えていません。残したいことは引き継ぎメモに書かせてください
+- `POST /rotate` は認証なしで受け付けます。`server.host` を `127.0.0.1` 以外にする場合は、外から叩かれないようにしてください
+
 ## テスト
 
 `tests/` には2種類あります。いずれも pytest ではなく単体スクリプトです。
@@ -292,6 +356,7 @@ Claude Code には時計がありません。会話が長く続くと、マネ�
 
 ```bash
 .venv/bin/python tests/test_current_time_unit.py    # 現在時刻の前置
+.venv/bin/python tests/test_rotation_unit.py        # 毎晩の入れ替え・POST /rotate
 ```
 
 ## トラブルシューティング

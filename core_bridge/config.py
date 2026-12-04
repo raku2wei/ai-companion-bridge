@@ -57,6 +57,67 @@ class ManagerConfig:
 
 
 @dataclass
+class DailyRotationConfig:
+    """毎晩のセッションの入れ替え(manager.py の _daily_rotation_loop)。
+
+    会話が長く続いたセッションは、翌朝の最初のやり取りで大きな文脈を
+    読み直すことになる。業務の終わりに引き継ぎメモを書かせてから新しい
+    セッションへ切り替え、翌朝を小さいセッションで迎えるための仕組み。
+
+    切り替えのきっかけは3つ。どれも「今のセッションが直近の営業日の
+    evening_start より前に始まっている」ときだけ動くため、ブリッジを
+    再起動しても二重には切り替わらない。
+      1. 退勤の挨拶: マネージャーが引き継ぎメモを更新して POST /rotate を叩く
+         (ターンが終わってから切り替える)
+      2. 夕方以降の無操作: evening_start 以降に idle_minutes 無操作なら
+         引き継ぎを頼む注記を送り、その応答が終わったら切り替える
+      3. 朝の保険: 夜に切り替わらなかった日は、翌営業日に手すきになった
+         時点で切り替える(引き継ぎメモが最後の会話より古ければ見送る)
+    会話中(ターン進行中)と部下タスクの実行中は待つ。
+
+    enabled が False でも、POST /rotate の予約だけは受け付けて実行する。
+    """
+
+    enabled: bool = False
+    # 営業日(ISO の曜日番号。1=月 … 7=日)
+    business_days: list[int] = field(default_factory=lambda: [1, 2, 3, 4, 5])
+    # 判定に使うタイムゾーン(IANA 名)
+    timezone: str = "Asia/Tokyo"
+    # この時刻(現地 "HH:MM")より後を「業務終了の可能性がある時間帯」とみなす
+    evening_start: str = "18:00"
+    # evening_start 以降、この分数だけ会話も部下の作業もなければ退勤とみなす。
+    # プロンプトキャッシュの有効期限(1時間)より短くしておくと、引き継ぎの
+    # 応答がキャッシュの作り直しにならない
+    idle_minutes: float = 40.0
+    # 判定間隔(秒)
+    check_seconds: float = 60.0
+    # 直近の文脈(トークン)がこれ未満なら切り替えない(効果が小さく、
+    # 会話の記憶を失うだけになるため)。0 なら常に切り替え対象
+    min_context_tokens: int = 100_000
+    # 朝の保険を使うか
+    morning_fallback: bool = True
+    # 引き継ぎメモ(manager.cwd 基準の相対パス、または絶対パス)
+    handoff_path: str = "notes/handoff.md"
+    # 朝の保険: 引き継ぎメモの更新が会話の最終更新よりこの時間以上古ければ
+    # 切り替えない(引き継いでいない内容を失わないため)
+    handoff_max_lag_hours: float = 3.0
+    # 夕方の無操作で送る注記。{handoff_path} は上の値に置き換わる。
+    # マネージャーの応答は自発発話として読み上げられる
+    handoff_note: str = (
+        "[システム注記: 業務終了の引き継ぎ] しばらく操作がないため、この応答が"
+        "終わったらブリッジがセッションを新しくする。{handoff_path} を現況"
+        "(進行中タスク/懸案/直近の方針/旧セッションID)に更新すること。"
+        "POST /rotate は不要。ユーザーへの発話は一言でよい]"
+    )
+    # 新しいセッションへ最初に送る指示
+    startup_prompt: str = (
+        "[システム注記: 定期の入れ替え] ブリッジが新しいセッションに切り替えた。"
+        "CLAUDE.md の「セッション開始時にやること」を実行すること。"
+        "ユーザーへの発話は一言でよい]"
+    )
+
+
+@dataclass
 class TtsWarmupConfig:
     # AivisSpeech エンジンのウォームアップ(起動時+アイドル明けの発話前)
     enabled: bool = True
@@ -74,9 +135,31 @@ class AppConfig:
     character: CharacterConfig = field(default_factory=CharacterConfig)
     manager: ManagerConfig = field(default_factory=ManagerConfig)
     tts_warmup: TtsWarmupConfig = field(default_factory=TtsWarmupConfig)
+    daily_rotation: DailyRotationConfig = field(default_factory=DailyRotationConfig)
     spontaneous_enabled: bool = True
     # マネージャーセッションIDの永続化先(config.yaml と同じディレクトリ)
     state_path: Path = Path("state.json")
+
+
+def _load_daily_rotation(raw: dict) -> DailyRotationConfig:
+    """config.yaml の daily_rotation セクションを読む(未指定なら無効)。"""
+    d = DailyRotationConfig()
+    return DailyRotationConfig(
+        enabled=bool(raw.get("enabled", d.enabled)),
+        business_days=[int(x) for x in raw.get("business_days") or d.business_days],
+        timezone=str(raw.get("timezone", d.timezone)),
+        evening_start=str(raw.get("evening_start", d.evening_start)),
+        idle_minutes=float(raw.get("idle_minutes", d.idle_minutes)),
+        check_seconds=float(raw.get("check_seconds", d.check_seconds)),
+        min_context_tokens=int(raw.get("min_context_tokens", d.min_context_tokens)),
+        morning_fallback=bool(raw.get("morning_fallback", d.morning_fallback)),
+        handoff_path=str(raw.get("handoff_path", d.handoff_path)),
+        handoff_max_lag_hours=float(
+            raw.get("handoff_max_lag_hours", d.handoff_max_lag_hours)
+        ),
+        handoff_note=str(raw.get("handoff_note") or d.handoff_note),
+        startup_prompt=str(raw.get("startup_prompt") or d.startup_prompt),
+    )
 
 
 def load_config(path: Path) -> AppConfig:
@@ -134,6 +217,7 @@ def load_config(path: Path) -> AppConfig:
             url=str(tts_warmup_raw.get("url", "http://127.0.0.1:10101")),
             text=str(tts_warmup_raw.get("text", "ん")),
         ),
+        daily_rotation=_load_daily_rotation(raw.get("daily_rotation") or {}),
         spontaneous_enabled=bool(spontaneous_raw.get("enabled", True)),
         state_path=_resolve(raw.get("state_path", "state.json")),
     )
