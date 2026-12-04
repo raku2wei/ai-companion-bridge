@@ -201,6 +201,8 @@ ai-companion-bridge を起動した状態で:
 | `thinking` | `"adaptive"` | `"adaptive"`(必要時のみ思考)/ `"disabled"` / `null`(未指定)。コード既定値は `null` |
 | `mcp_allow` | `[]` | MCP サーバー許可リスト。`null` で制限なし(コード既定値も `null`)。コネクタ名 / URL パターン / ローカルサーバー名 |
 | `pacing` | `false` | delta ごとに `character.speech.done` を待つ。パッチ未適用の AITuberKit 用 |
+| `inject_current_time` | `true` | マネージャーへ送る本文の先頭行に現在時刻を付ける(→「現在時刻の前置」) |
+| `current_time_timezone` | `"Asia/Tokyo"` | 上の時刻行のタイムゾーン(IANA 名) |
 
 ### `tts_warmup`
 
@@ -259,15 +261,37 @@ curl http://127.0.0.1:8000/health
 - 復元されるのはマネージャー本人の会話履歴のみ。旧プロセスで起動していた部下エージェントの実行状態は復元されません
 - Claude Code の auto-memory はこの仕組みとは独立に働くため、`resume: false` でも記憶が残ることがあります
 
+## 現在時刻の前置(`manager.inject_current_time`)
+
+Claude Code には時計がありません。会話が長く続くと、マネージャーが体感で時刻を言ってずれることがあります。そこでブリッジがマネージャーへ送る本文の先頭行に、次の1行を付けます。
+
+```
+[現在時刻 2026-10-27 21:45 JST]
+こんにちは
+```
+
+- マネージャーへの送信はすべて `ManagerSession._query()` を通り、そこで付けます(ユーザー発話のほか、毎晩の入れ替えで送る注記・開始指示にも付きます)
+- タイムゾーンは `manager.current_time_timezone`(既定 `Asia/Tokyo`)。実行環境の TZ には依存しません
+- `manager.inject_current_time: false` で付けません
+- マネージャー側の `CLAUDE.md` に「時刻はこの行を使う。無ければ `date` を引く。体感で言わない」と書いておくと効きます(`examples/manager/CLAUDE.md` に例があります)
+
 ## テスト
 
-すべて「ai-companion-bridge を起動した状態で実行する」結合テストです(pytest ではなく単体スクリプト)。
+`tests/` には2種類あります。いずれも pytest ではなく単体スクリプトです。
+
+結合テスト(ai-companion-bridge を起動した状態で実行。Claude Code を呼ぶため利用枠を使います):
 
 ```bash
 .venv/bin/python tests/test_roundtrip.py            # 往復とレイテンシ計測
 .venv/bin/python tests/test_bridge_fixes.py         # 多重接続防御・重複排除
 .venv/bin/python tests/test_streaming_sentences.py  # 文単位ストリーミング(pacing: false)
 .venv/bin/python tests/test_streaming_pacing.py     # ペーシング(pacing: true で起動)
+```
+
+単体テスト(起動不要。SDK クライアントを代役に差し替えるため Claude Code を呼ばず、利用枠を使いません):
+
+```bash
+.venv/bin/python tests/test_current_time_unit.py    # 現在時刻の前置
 ```
 
 ## トラブルシューティング

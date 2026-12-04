@@ -47,6 +47,13 @@ class ManagerConfig:
     # AITuberKit では不要のため False が新デフォルト。パッチ未適用の
     # AITuberKit に戻す場合の保険として True にできる。
     pacing: bool = False
+    # マネージャーへ送るすべての本文(ユーザー発話・引き継ぎの注記・
+    # 入れ替え後の開始指示)の先頭行に「[現在時刻 YYYY-MM-DD HH:MM JST]」を
+    # 付けるかどうか。Claude Code には時計が無く、長い会話の後半で
+    # 体感の時刻がずれることへの対策。False で付けない。
+    inject_current_time: bool = True
+    # 上の時刻行のタイムゾーン(IANA 名)。実行環境の TZ には依存しない
+    current_time_timezone: str = "Asia/Tokyo"
 
 
 @dataclass
@@ -110,6 +117,16 @@ def load_config(path: Path) -> AppConfig:
                 else None
             ),
             pacing=bool(manager_raw.get("pacing", False)),
+            inject_current_time=bool(
+                manager_raw.get(
+                    "inject_current_time", ManagerConfig.inject_current_time
+                )
+            ),
+            current_time_timezone=str(
+                manager_raw.get(
+                    "current_time_timezone", ManagerConfig.current_time_timezone
+                )
+            ),
         ),
         tts_warmup=TtsWarmupConfig(
             enabled=bool(tts_warmup_raw.get("enabled", True)),

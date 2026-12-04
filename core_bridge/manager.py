@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from zoneinfo import ZoneInfo
 
 from claude_agent_sdk import (
     AssistantMessage,
@@ -73,6 +74,23 @@ CLAUDE_AI_CONNECTOR_URLS: dict[str, str] = {
 PACING_BASE_TIMEOUT_SEC = 5.0
 PACING_PER_CHAR_SEC = 0.15
 PACING_MAX_TIMEOUT_SEC = 60.0
+
+
+def current_time_line(now: datetime | None = None, tz: str = "Asia/Tokyo") -> str:
+    """マネージャーへ添える現在時刻の1行(例: [現在時刻 2026-10-27 21:45 JST])。
+
+    now は aware な datetime(タイムゾーン付き)を想定し、tz へ変換して分まで
+    出す。None なら現在時刻。末尾はタイムゾーンの略称(Asia/Tokyo なら JST)。
+    """
+    current = (now or datetime.now(timezone.utc)).astimezone(ZoneInfo(tz))
+    return f"[現在時刻 {current:%Y-%m-%d %H:%M} {current:%Z}]"
+
+
+def with_current_time(
+    text: str, now: datetime | None = None, tz: str = "Asia/Tokyo"
+) -> str:
+    """本文の先頭行に現在時刻の1行を付ける。"""
+    return f"{current_time_line(now, tz)}\n{text}"
 
 
 @dataclass
@@ -282,6 +300,21 @@ class ManagerSession:
             await self._client.disconnect()
             self._client = None
 
+    # ---- マネージャーへの送信(共通の出口) -------------------------------
+
+    async def _query(self, client: Any, text: str) -> None:
+        """マネージャーへ本文を送る唯一の出口。
+
+        manager.inject_current_time が有効なら、送信の直前に
+        「[現在時刻 YYYY-MM-DD HH:MM JST]」を先頭行に付ける。
+        マネージャーへ送る経路を増やすときは、必ずここを通すこと。
+        """
+        if self._config.manager.inject_current_time:
+            text = with_current_time(
+                text, tz=self._config.manager.current_time_timezone
+            )
+        await client.query(text)
+
     # ---- ユーザー発話 ---------------------------------------------------
 
     async def handle_user_utterance(
@@ -294,7 +327,7 @@ class ManagerSession:
         # マネージャーが考えている間に AivisSpeech を温める(アイドル明けのみ)
         self._tts_warmup.schedule()
         self._pending.append(_PendingRequest(request_id=request_id, send=send))
-        await self._client.query(text)
+        await self._query(self._client, text)
         logger.info("ユーザー発話をマネージャーへ送信: %r (requestId=%s)", text, request_id)
 
     # ---- 応答ストリームの常駐処理 -----------------------------------------
