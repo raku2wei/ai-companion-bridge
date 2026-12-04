@@ -4,6 +4,27 @@
 
 **English**: ai-companion-bridge is a small WebSocket bridge between [AITuberKit](https://github.com/tegnike/aituber-kit)'s "external linkage mode" and a long-lived Claude Code session driven by the Claude Agent SDK. Speak to the avatar and your utterance is routed to the Claude Code session; the reply comes back as the avatar's voice, in your character's tone, with per-sentence emotion tags. If you configure the Claude Code session as a task manager / orchestrator, you can check on background agents by voice, and the avatar will proactively report when a delegated task finishes.
 
+## このリポジトリの位置づけ(2026-12 時点)
+
+作者の手元では、画面を AITuberKit から自作のフロントへ移し、ほかにもいくつか機能を足して毎日使っています。このリポジトリは、そのうち AITuberKit とつなぐ最小構成に、手元で効果のあった次の仕組みを足したものです。
+
+- マネージャーへ送る本文の先頭に現在時刻を付ける(→「現在時刻の前置」)
+- 毎晩、引き継ぎメモを書かせてからセッションを新しくする(→「毎晩の入れ替え」)
+- サンプルの `CLAUDE.md` と部下エージェントの定義の例(`examples/`)
+
+経緯と使ってみた結果は次の記事に書いています。
+
+- [10枚以上のターミナル管理をやめて、AIキャラクターのマネージャーを雇った話 ── Claude Code×AITuberKit](https://toranoana-lab.hatenablog.com/entry/2026/08/04/100000)(2026-08)
+- [話しかけるだけのAIマネージャー、4か月目の答え合わせ ── AITuberKitから自作フロントへ](https://toranoana-lab.hatenablog.com/entry/2026/12/02/183000)(2026-12)
+
+記事で触れていても、このリポジトリに入っていないもの:
+
+- 自作のフロント(画面と音声の窓口)。このリポジトリの画面は AITuberKit のままです
+- 使用上限に達したときの扱い(予備モデルへの切り替え・リセット時刻の読み上げ)
+- 応答が返らないときの見張り(watchdog)と、ターンの中断(`control.cancel` / `POST /interrupt`)
+- チャット・課題管理などの通知を検知してマネージャーへ知らせる仕組み
+- セッションの替え時(経過日数・文脈の大きさ)を知らせる準備サイン
+
 ---
 
 ## アーキテクチャ
@@ -52,6 +73,8 @@ sequenceDiagram
 - **TTS ウォームアップ**: AivisSpeech のアイドル明け初回レイテンシを抑えるため、ダミー合成でエンジンを温める
 - **多重接続・二重送信の防御**: 開発モードの React StrictMode 由来の二重接続・重複メッセージをブリッジ側で吸収する
 - **応答高速化オプション**: アダプティブ思考、MCP コネクタの許可リストによるプロンプト削減
+- **現在時刻の前置**: マネージャーへ送る本文の先頭に `[現在時刻 …]` を付け、体感の時刻を言わせない
+- **毎晩の入れ替え**: 退勤の挨拶(`POST /rotate`)や夕方以降の無操作をきっかけに、引き継ぎメモを書かせてからセッションを新しくする
 
 ## 必要なもの
 
@@ -392,6 +415,8 @@ curl -s http://127.0.0.1:8000/health                # daily_rotation に状態�
 - AITuberKit は 1 タブでのみ利用してください
 - 応答キャンセル(`control.cancel` → `client.interrupt()`)は未実装です
 - 長期記憶(ベクトル検索等)やキャラ切替 API は未実装です
+- 毎晩の入れ替えは、ブリッジのプロセスが動いている間だけ働きます(夜に止めて朝に起動した場合は、起動後に朝の保険が判定します)
+- 作者の手元にあってこのリポジトリに無いもの(自作フロント・使用上限の扱いなど)は、冒頭の「このリポジトリの位置づけ」を参照してください
 
 ## ライセンスと免責
 
