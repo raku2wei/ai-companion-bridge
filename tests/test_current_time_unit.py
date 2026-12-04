@@ -132,6 +132,15 @@ def test_config_load() -> None:
     )
     m = load_config(custom).manager
     assert m.inject_current_time is False and m.current_time_timezone == "UTC", m
+    # タイムゾーン名の書き間違いは、発話のたびでなく読み込み時にエラーにする
+    bad = d / "bad.yaml"
+    bad.write_text('manager:\n  current_time_timezone: "Asia/Tokio"\n', encoding="utf-8")
+    try:
+        load_config(bad)
+    except ValueError as e:
+        assert "current_time_timezone" in str(e), e
+    else:
+        raise AssertionError("不正なタイムゾーン名が通った")
     # 同梱の設定サンプルも読めること
     example = Path(__file__).resolve().parents[1] / "config.example.yaml"
     m = load_config(example).manager

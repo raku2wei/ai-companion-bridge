@@ -83,6 +83,14 @@ ROTATION_TURN_GRACE_SEC = 5.0
 RUNNING_TASK_STALE_SEC = 6 * 3600.0
 # 部下タスクの終了を表す状態(task_updated の patch.status)
 TERMINAL_TASK_STATUSES = frozenset({"completed", "failed", "stopped", "killed"})
+# 「ターン進行中」のまま SDK から何も届かずにこの秒数が過ぎたら、ResultMessage の
+# 取りこぼしなどで進行中の印が残ったとみなす(入れ替えが永久に止まらないようにするため)
+TURN_STALE_SEC = 30 * 60.0
+# 受信したときに「ターン進行中」とみなすメッセージの型(名前で見る。SDK の版で
+# 型の有無が違うため)。RateLimitEvent などターンの外でも届きうるものは含めない
+_TURN_MESSAGE_TYPES = frozenset({"AssistantMessage", "UserMessage", "StreamEvent"})
+# 切り替えの最中に届いた発話へ返す文言
+ROTATING_MESSAGE = "セッションを切り替え中です。少し待ってから、もう一度話しかけてください。"
 
 
 def current_time_line(now: datetime | None = None, tz: str = "Asia/Tokyo") -> str:
@@ -163,6 +171,13 @@ class ManagerSession:
         # ターン進行中か(送信〜ResultMessage)と、最後にターンが終わった時刻
         self._turn_active: bool = False
         self._last_turn_end: float = 0.0
+        # SDK から最後に何か受信した時刻(進行中の印が残ったときの上限判定用)
+        self._last_message_at: float = 0.0
+        # 入れ替えの最中か(この間に届いた発話は受け付けない)
+        self._rotating: bool = False
+        # 自動の入れ替え(夕方・朝)に失敗した夕方の境界(ISO 文字列)。
+        # 同じ境界の間は自動ではやり直さない(失敗を毎分繰り返さないため)
+        self._rotation_failed_boundary: str | None = None
         # 実行中の部下タスク(task_id → 開始通知を受けた monotonic 時刻)。
         # 入れ替えは CLI プロセスを切り替えるため、部下が走っている間は待つ
         # (プロセスごと部下が止まってしまう)
@@ -318,14 +333,15 @@ class ManagerSession:
 
     # ---- 毎晩のセッションの入れ替え(daily_rotation) ------------------------
     #
-    # 切り替えのきっかけは3つ(どれも「今のセッションが直近の営業日の夕方より前に
-    # 始まっている」ときだけ動く。日付の記録を持たないので再起動しても二重に動かない)
+    # 切り替えのきっかけは3つ。
     #   1. 退勤の挨拶: マネージャーが引き継ぎメモを更新して POST /rotate
-    #      → ターン終了後に切り替え
+    #      → ターン終了・部下タスクなしを待って切り替え(ほかの条件は見ない)
     #   2. 夕方以降の無操作: evening_start 以降に idle_minutes 無操作なら引き継ぎ注記
     #      → その応答が終わったら切り替え
-    #   3. 朝の保険: 夜に切り替わらなかった日は、翌営業日に最初に手すきになった時点で
-    #      切り替える(引き継ぎメモが最後の会話より古ければ見送り)
+    #   3. 朝の保険: 夜に切り替わらなかった日は、翌営業日以降に idle_minutes 無操作に
+    #      なった時点で切り替える(引き継ぎメモが最後の会話より古ければ見送り)
+    # 2 と 3 は「今のセッションが直近の営業日の夕方より前に始まっている」ときだけ動く
+    # (日付の記録を持たないので、再起動しても二重には動かない)。
 
     def _track_task(self, message: Any) -> None:
         """部下タスクの開始・終了を記録する(入れ替えを待つかどうかの判定用)。
@@ -432,8 +448,17 @@ class ManagerSession:
 
     def _is_idle_for_rotation(self) -> bool:
         """ターンが終わっていて、切り替えてよい状態か(部下タスクは別途見る)。"""
-        if self._turn_active or self._pending or self._spontaneous is not None:
+        if self._rotating or self._pending or self._spontaneous is not None:
             return False
+        if self._turn_active:
+            if time.monotonic() - self._last_message_at < TURN_STALE_SEC:
+                return False
+            # ResultMessage の取りこぼし・CLI の停止などで進行中の印が残った
+            logger.warning(
+                "SDK から %.0f 分受信が無いため、ターン進行中の印を外します",
+                TURN_STALE_SEC / 60,
+            )
+            self._turn_active = False
         # 応答完了直後に CLI が待ち行列の次のターンを始めることがあるため少し待つ
         return time.monotonic() - self._last_turn_end >= ROTATION_TURN_GRACE_SEC
 
@@ -499,12 +524,18 @@ class ManagerSession:
             self._rotation_requested = None
             if not await self.rotate_session(reason=reason):
                 self.last_rotation_skip = f"{now:%Y-%m-%d %H:%M}: 切り替え失敗({reason})"
+                if reason == "evening-idle":
+                    self._rotation_failed_boundary = self._evening_boundary(now).isoformat()
             return
 
         if not cfg.enabled:
             # 無効時は予約(POST /rotate)の実行だけを担う
             return
         if now.isoweekday() not in cfg.business_days or not self._needs_rotation(now):
+            return
+        if self._rotation_failed_boundary == self._evening_boundary(now).isoformat():
+            # この夕方の境界で一度失敗している。次の境界まで自動ではやり直さない
+            # (POST /rotate による手動の予約は受け付ける)
             return
         tokens = self._current_context_tokens()
         if tokens is not None and tokens < cfg.min_context_tokens:
@@ -534,8 +565,10 @@ class ManagerSession:
                     )
             return
 
-        # 3. 朝の保険: 夜に切り替わらなかった → 引き継ぎが新しければ切り替える
-        if not cfg.morning_fallback:
+        # 3. 朝の保険: 夜に切り替わらなかった → しばらく無操作で、引き継ぎが新しければ
+        #    切り替える。無操作を条件にしないと、日付をまたいだ深夜や昼間の会話の
+        #    合間(ターン終了から数秒)でも切り替わってしまう
+        if not cfg.morning_fallback or idle < cfg.idle_minutes * 60:
             return
         lag = self._handoff_lag_hours()
         if lag is None or lag > cfg.handoff_max_lag_hours:
@@ -548,7 +581,12 @@ class ManagerSession:
                 self.last_rotation_skip = skip
                 logger.warning("%s", skip)
             return
-        await self.rotate_session(reason="morning-fallback")
+        if not await self.rotate_session(reason="morning-fallback"):
+            self._rotation_failed_boundary = self._evening_boundary(now).isoformat()
+            self.last_rotation_skip = (
+                f"{now:%Y-%m-%d %H:%M}: 切り替え失敗(morning-fallback)。"
+                "次の夕方の境界まで自動ではやり直さない"
+            )
 
     def ensure_rotation_worker(self) -> None:
         """予約を実行する判定ループが動いていなければ起動する(daily_rotation 無効時用)。"""
@@ -588,7 +626,17 @@ class ManagerSession:
         → daily_rotation.startup_prompt を送ってセッション開始時の手順を実行させる。
         新しいセッションの開始に失敗したら、state.json を戻して旧セッションへ
         resume で戻る。AITuberKit との接続は切れない。
+        切り替えの最中に届いた発話には「切り替え中」のエラーを返す
+        (旧セッションへ送って応答が消える・新しいセッションの返事と取り違える、を防ぐ)。
         """
+        # await より前に立てる(判定を通ってから切り替え始めるまでの隙間を作らない)
+        self._rotating = True
+        try:
+            return await self._rotate_session(reason)
+        finally:
+            self._rotating = False
+
+    async def _rotate_session(self, reason: str) -> bool:
         old_client = self._client
         old_session_id = self.session_id or self._load_saved_session_id()
         logger.warning(
@@ -684,6 +732,8 @@ class ManagerSession:
                 text, tz=self._config.manager.current_time_timezone
             )
         await client.query(text)
+        # 送った時点からターンが始まる(進行中の印が残ったときの上限判定の起点)
+        self._last_message_at = time.monotonic()
 
     # ---- ユーザー発話 ---------------------------------------------------
 
@@ -691,9 +741,17 @@ class ManagerSession:
         self, text: str, request_id: str, send: SendFn
     ) -> None:
         """AITuberKit から届いたユーザー発話をマネージャーへ渡す。"""
+        if self._rotating:
+            await send(protocol.chat_error("core", request_id, ROTATING_MESSAGE))
+            return
         if self._client is None:
             await send(protocol.chat_error("core", request_id, "マネージャー未起動"))
             return
+        if self._rotation_requested == "evening-idle":
+            # 夕方の引き継ぎ注記のあとにユーザーが戻ってきた。切り替えは取り消す
+            # (引き継ぎメモは更新済みなので、次は朝の保険が判定する)
+            self._rotation_requested = None
+            logger.info("夕方の引き継ぎ後にユーザーの発話があったため、切り替えの予約を取り消しました")
         # マネージャーが考えている間に AivisSpeech を温める(アイドル明けのみ)
         self._tts_warmup.schedule()
         self._pending.append(_PendingRequest(request_id=request_id, send=send))
@@ -714,8 +772,8 @@ class ManagerSession:
           - 自発発話が無効(config の spontaneous.enabled: false)
           - ユーザーとの会話が進行中(応答に割り込まないため)
         """
-        if self._client is None:
-            logger.warning("注記の送信を要求されましたがマネージャー未接続です")
+        if self._client is None or self._rotating:
+            logger.warning("注記の送信を要求されましたがマネージャー未接続(または切り替え中)です")
             return False
         if not self._config.spontaneous_enabled:
             logger.info("自発発話が無効なため注記を送りません")
@@ -752,11 +810,14 @@ class ManagerSession:
 
     async def _dispatch(self, message: Any) -> None:
         # ターンの進行(部下の完了報告などの自発ターンは CLI が自分で始めるため、
-        # ResultMessage 以外の受信で進行中とみなす)。入れ替えの判定に使う
+        # 応答・ツール結果・init の受信で進行中とみなす)。入れ替えの判定に使う
+        self._last_message_at = time.monotonic()
         if isinstance(message, ResultMessage):
             self._turn_active = False
             self._last_turn_end = time.monotonic()
-        elif not isinstance(message, SystemMessage) or message.subtype == "init":
+        elif type(message).__name__ in _TURN_MESSAGE_TYPES or (
+            isinstance(message, SystemMessage) and message.subtype == "init"
+        ):
             self._turn_active = True
         # 部下タスクの開始・終了(task_started / task_notification / task_updated)
         self._track_task(message)

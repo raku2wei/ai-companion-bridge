@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import time as dtime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import yaml
 
@@ -64,16 +66,16 @@ class DailyRotationConfig:
     読み直すことになる。業務の終わりに引き継ぎメモを書かせてから新しい
     セッションへ切り替え、翌朝を小さいセッションで迎えるための仕組み。
 
-    切り替えのきっかけは3つ。どれも「今のセッションが直近の営業日の
-    evening_start より前に始まっている」ときだけ動くため、ブリッジを
-    再起動しても二重には切り替わらない。
+    切り替えのきっかけは3つ。
       1. 退勤の挨拶: マネージャーが引き継ぎメモを更新して POST /rotate を叩く
-         (ターンが終わってから切り替える)
+         (ターン終了・部下タスクなしを待って切り替える。ほかの条件は見ない)
       2. 夕方以降の無操作: evening_start 以降に idle_minutes 無操作なら
          引き継ぎを頼む注記を送り、その応答が終わったら切り替える
-      3. 朝の保険: 夜に切り替わらなかった日は、翌営業日に手すきになった
-         時点で切り替える(引き継ぎメモが最後の会話より古ければ見送る)
-    会話中(ターン進行中)と部下タスクの実行中は待つ。
+      3. 朝の保険: 夜に切り替わらなかった日は、翌営業日以降に idle_minutes
+         無操作になった時点で切り替える(引き継ぎメモが最後の会話より古ければ見送る)
+    2 と 3 は enabled が True のときだけ、「今のセッションが直近の営業日の
+    evening_start より前に始まっている」場合に動く(ブリッジを再起動しても
+    二重には切り替わらない)。どれも会話中(ターン進行中)と部下タスクの実行中は待つ。
 
     enabled が False でも、POST /rotate の予約だけは受け付けて実行する。
     """
@@ -162,6 +164,28 @@ def _load_daily_rotation(raw: dict) -> DailyRotationConfig:
     )
 
 
+def _validate(config: "AppConfig") -> None:
+    """書き間違えると実行中に毎回例外になる設定値を、起動時に確かめる。"""
+    for key, tz in (
+        ("manager.current_time_timezone", config.manager.current_time_timezone),
+        ("daily_rotation.timezone", config.daily_rotation.timezone),
+    ):
+        try:
+            ZoneInfo(tz)
+        except Exception as e:
+            raise ValueError(f"{key} のタイムゾーン名が不正です: {tz!r}") from e
+    try:
+        dtime.fromisoformat(config.daily_rotation.evening_start)
+    except ValueError as e:
+        raise ValueError(
+            "daily_rotation.evening_start は \"HH:MM\" で書いてください: "
+            f"{config.daily_rotation.evening_start!r}"
+        ) from e
+    bad_days = [d for d in config.daily_rotation.business_days if not 1 <= d <= 7]
+    if bad_days:
+        raise ValueError(f"daily_rotation.business_days は 1〜7 で書いてください: {bad_days}")
+
+
 def load_config(path: Path) -> AppConfig:
     """config.yaml を読み込む。相対パスは config.yaml の位置を基準に解決する。"""
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
@@ -177,7 +201,7 @@ def load_config(path: Path) -> AppConfig:
     tts_warmup_raw = raw.get("tts_warmup") or {}
     spontaneous_raw = raw.get("spontaneous") or {}
 
-    return AppConfig(
+    config = AppConfig(
         server=ServerConfig(
             host=server_raw.get("host", "0.0.0.0"),
             port=int(server_raw.get("port", 8000)),
@@ -221,3 +245,5 @@ def load_config(path: Path) -> AppConfig:
         spontaneous_enabled=bool(spontaneous_raw.get("enabled", True)),
         state_path=_resolve(raw.get("state_path", "state.json")),
     )
+    _validate(config)
+    return config

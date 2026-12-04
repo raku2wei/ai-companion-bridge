@@ -14,7 +14,14 @@
   6. 夕方以降の無操作で引き継ぎの注記 → 応答が終わったら切り替え
   7. 朝の保険と、切り替え済みの判定(営業日の夕方が境界)・見送りの条件
   8. rotate_session: state.json 退避 → 新規セッション → 開始指示、失敗時は旧セッションへ復帰
-  9. HTTP の POST /rotate と /health(サーバーは起動せず FastAPI のテストクライアントで)
+  9. HTTP の POST /rotate と /health(サーバーは起動せず FastAPI のテストクライアントで)。
+     ループバック以外・Origin 付き(ブラウザから)の要求は 403
+ 10. 朝の保険は、会話の合間(昼間・日付をまたいだ深夜)には発火しない
+ 11. 自動の切り替えに失敗したら、次の夕方の境界まではやり直さない
+ 12. ターン進行中の印(ターンの外で届くメッセージでは立てない・長く受信が無ければ外す)
+ 13. 切り替えの最中に届いた発話には「切り替え中」のエラーを返す
+ 14. 夕方の引き継ぎのあとにユーザーが戻ったら、切り替えの予約を取り消す
+ 15. 設定値の検証(タイムゾーン名・evening_start・business_days)
 
 使い方:
     .venv/bin/python tests/test_rotation_unit.py
@@ -27,13 +34,14 @@ import json
 import re
 import sys
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from claude_agent_sdk import ResultMessage, SystemMessage
+from claude_agent_sdk import AssistantMessage, ResultMessage, SystemMessage
 
 from core_bridge.config import (
     AppConfig,
@@ -42,7 +50,7 @@ from core_bridge.config import (
     TtsWarmupConfig,
     load_config,
 )
-from core_bridge.manager import ManagerSession
+from core_bridge.manager import ROTATING_MESSAGE, TURN_STALE_SEC, ManagerSession
 from core_bridge.persona import CharacterPersona
 from core_bridge.rotation import (
     last_context_tokens,
@@ -197,7 +205,9 @@ def _make_session(*, inject_time: bool = False, cwd: str = "/tmp", **daily) -> M
     return session
 
 
-def _stub_daily(session: ManagerSession, *, started, tokens=300_000, lag=0.5, idle=3600.0) -> dict:
+def _stub_daily(
+    session: ManagerSession, *, started, tokens=300_000, lag=0.5, idle=3600.0, ok=True
+) -> dict:
     """入れ替えの判定材料(実ファイル)を差し替え、rotate_session を記録に置き換える。"""
     calls: dict = {"rotate": [], "started": started, "tokens": tokens, "lag": lag, "idle": idle}
     session._current_context_tokens = lambda: calls["tokens"]  # type: ignore[assignment]
@@ -207,7 +217,7 @@ def _stub_daily(session: ManagerSession, *, started, tokens=300_000, lag=0.5, id
 
     async def fake_rotate(reason: str) -> bool:
         calls["rotate"].append(reason)
-        return True
+        return ok
 
     session.rotate_session = fake_rotate  # type: ignore[assignment]
     return calls
@@ -260,6 +270,7 @@ async def test_rotate_request() -> None:
     now = _jst(2026, 9, 30, 20, 0)
     # マネージャーが curl を叩いている最中(ターン進行中)は切り替えない
     session._turn_active = True
+    session._last_message_at = time.monotonic()
     result = session.request_rotation("POST /rotate")
     assert result["accepted"] is True
     await session._daily_rotation_tick(now)
@@ -338,6 +349,7 @@ async def test_morning_fallback_and_boundaries() -> None:
     session = _make_session()
     calls = _stub_daily(session, started=_jst(2026, 9, 30, 9, 0))
     session._turn_active = True
+    session._last_message_at = time.monotonic()
     await session._daily_rotation_tick(_jst(2026, 10, 1, 9, 0))
     assert calls["rotate"] == []
     # 引き継ぎメモが最後の会話より古い → 見送り(理由を記録)
@@ -381,6 +393,161 @@ async def test_morning_fallback_and_boundaries() -> None:
         await session._daily_rotation_tick(now)
         assert calls["rotate"] == [], (started, tokens, now)
     print("[test] OK: 朝の保険・切り替え済みの判定(営業日の夕方が境界)・見送り条件")
+
+async def test_morning_requires_idle() -> None:
+    """朝の保険は、会話の合間(ターン終了から数秒)には発火しない。"""
+    started = _jst(2026, 9, 28, 9, 0)  # 月曜の朝に始まったセッション
+    for label, now, idle in (
+        ("火 10:30・最後の更新から10秒", _jst(2026, 9, 29, 10, 30), 10.0),
+        ("火 0:05・最後の更新から60秒", _jst(2026, 9, 29, 0, 5), 60.0),
+        ("火 10:30・最後の更新から39分", _jst(2026, 9, 29, 10, 30), 39 * 60.0),
+    ):
+        session = _make_session()
+        calls = _stub_daily(session, started=started, idle=idle, lag=0.5)
+        _turn_finished(session)
+        await session._daily_rotation_tick(now)
+        assert calls["rotate"] == [], (label, calls["rotate"])
+    # idle_minutes(40分)以上の無操作なら切り替える(日付をまたいだ深夜も同じ)
+    for now in (_jst(2026, 9, 29, 10, 30), _jst(2026, 9, 29, 0, 5)):
+        session = _make_session()
+        calls = _stub_daily(session, started=started, idle=41 * 60.0, lag=0.5)
+        await session._daily_rotation_tick(now)
+        assert calls["rotate"] == ["morning-fallback"], (now, calls["rotate"])
+    print("[test] OK: 朝の保険は会話の合間(昼間・深夜)には発火せず、無操作 idle_minutes 以上で発火する")
+
+
+async def test_no_retry_after_failure() -> None:
+    """自動の切り替えに失敗したら、次の夕方の境界までは自動ではやり直さない。"""
+    session = _make_session()
+    calls = _stub_daily(session, started=_jst(2026, 9, 28, 9, 0), ok=False)
+    await session._daily_rotation_tick(_jst(2026, 9, 29, 8, 0))
+    await session._daily_rotation_tick(_jst(2026, 9, 29, 8, 1))
+    await session._daily_rotation_tick(_jst(2026, 9, 29, 13, 0))
+    assert calls["rotate"] == ["morning-fallback"], calls["rotate"]
+    assert "切り替え失敗" in (session.last_rotation_skip or ""), session.last_rotation_skip
+    # POST /rotate での手動の予約は受け付ける
+    session.request_rotation("POST /rotate")
+    await session._daily_rotation_tick(_jst(2026, 9, 29, 13, 1))
+    assert calls["rotate"] == ["morning-fallback", "POST /rotate"], calls["rotate"]
+    # 次の夕方の境界(火曜 18:00)を過ぎたら、また判定する(水曜の朝)
+    await session._daily_rotation_tick(_jst(2026, 9, 30, 8, 0))
+    assert calls["rotate"][-1] == "morning-fallback" and len(calls["rotate"]) == 3, calls["rotate"]
+
+    # 夕方の経路の失敗も同じ(同じ夕方に注記を送り直したり、朝にやり直したりしない)
+    session = _make_session()
+    calls = _stub_daily(session, started=_jst(2026, 9, 29, 9, 0), idle=50 * 60, ok=False)
+    session._save_session_id = lambda _sid: None  # type: ignore[assignment]
+    await session._daily_rotation_tick(_jst(2026, 9, 29, 18, 50))
+    assert session._rotation_requested == "evening-idle"
+    await session._dispatch(_result())
+    _turn_finished(session)
+    await session._daily_rotation_tick(_jst(2026, 9, 29, 18, 51))
+    await session._daily_rotation_tick(_jst(2026, 9, 29, 23, 0))
+    await session._daily_rotation_tick(_jst(2026, 9, 30, 8, 0))
+    assert calls["rotate"] == ["evening-idle"], calls["rotate"]
+    assert len(session._client.queries) == 1  # type: ignore[attr-defined]
+    print("[test] OK: 自動の切り替えに失敗したら、次の夕方の境界までやり直さない")
+
+
+async def test_turn_state() -> None:
+    """ターン進行中の印の立て方・外し方。"""
+    session = _make_session()
+    session._save_session_id = lambda _sid: None  # type: ignore[assignment]
+    _turn_finished(session)
+
+    class RateLimitEvent:  # ターンの外でも届きうる、SystemMessage でないメッセージの代役
+        pass
+
+    await session._dispatch(RateLimitEvent())
+    assert session._turn_active is False
+    await session._dispatch(_task("task_progress", "t1"))
+    assert session._turn_active is False
+    await session._dispatch(AssistantMessage(content=[], model="claude-model"))
+    assert session._turn_active is True
+    assert session._is_idle_for_rotation() is False
+    # 受信が長く途絶えたら、進行中の印が残っていても外す
+    session._last_message_at = time.monotonic() - TURN_STALE_SEC - 1
+    assert session._is_idle_for_rotation() is True and session._turn_active is False
+    # 自発発話の途中は切り替えない
+    session._spontaneous = object()  # type: ignore[assignment]
+    assert session._is_idle_for_rotation() is False
+    print("[test] OK: ターン進行中の印(ターン外のメッセージでは立てない・長く受信が無ければ外す)")
+
+
+async def test_utterance_during_rotation() -> None:
+    """切り替えの最中に届いた発話には「切り替え中」のエラーを返し、どこにも送らない。"""
+    import core_bridge.manager as manager_mod
+
+    class _SlowClient(_FakeClient):
+        async def connect(self) -> None:
+            await asyncio.sleep(0.2)
+
+    original = manager_mod.ClaudeSDKClient
+    manager_mod.ClaudeSDKClient = _SlowClient  # type: ignore[assignment]
+    try:
+        session = _make_session()
+        old: _FakeClient = session._client  # type: ignore[assignment]
+        events: list[dict] = []
+
+        async def send(event: dict) -> None:
+            events.append(event)
+
+        task = asyncio.create_task(session.rotate_session(reason="test"))
+        await asyncio.sleep(0.05)
+        assert session._rotating is True
+        await session.handle_user_utterance("聞こえる?", "req1", send)
+        assert await session.inject_note("注記") is False
+        assert [e["type"] for e in events] == ["chat.error"], events
+        assert ROTATING_MESSAGE in json.dumps(events[0], ensure_ascii=False), events
+        assert old.queries == [] and not session._pending
+        assert await task is True and session._rotating is False
+        session._reader_task.cancel()  # type: ignore[union-attr]
+    finally:
+        manager_mod.ClaudeSDKClient = original  # type: ignore[assignment]
+    print("[test] OK: 切り替えの最中の発話には「切り替え中」を返す")
+
+
+async def test_user_return_cancels_evening() -> None:
+    """夕方の引き継ぎのあとにユーザーが戻ったら、その晩の切り替えは取り消す。"""
+    session = _make_session()
+    calls = _stub_daily(session, started=_jst(2026, 9, 30, 9, 0), idle=50 * 60)
+    session._save_session_id = lambda _sid: None  # type: ignore[assignment]
+    await session._daily_rotation_tick(_jst(2026, 9, 30, 18, 50))
+    assert session._rotation_requested == "evening-idle"
+    await session._dispatch(_result())
+
+    async def send(_: dict) -> None:
+        pass
+
+    await session.handle_user_utterance("あ、もう一つだけ", "req1", send)
+    assert session._rotation_requested is None
+    await session._dispatch(_result())
+    _turn_finished(session)
+    await session._daily_rotation_tick(_jst(2026, 9, 30, 19, 0))
+    assert calls["rotate"] == []
+    # POST /rotate の予約は、ユーザーが話しても取り消さない
+    session.request_rotation("POST /rotate")
+    await session.handle_user_utterance("おやすみ", "req2", send)
+    assert session._rotation_requested == "POST /rotate"
+    print("[test] OK: 夕方の引き継ぎのあとにユーザーが戻ったら切り替えを取り消す")
+
+
+def test_config_validation(tmp: Path) -> None:
+    base = "manager:\n  cwd: /tmp\n"
+    for body, word in (
+        ('daily_rotation:\n  timezone: "Asia/Tokio"\n', "daily_rotation.timezone"),
+        ('daily_rotation:\n  evening_start: "6pm"\n', "evening_start"),
+        ("daily_rotation:\n  business_days: [0, 1]\n", "business_days"),
+    ):
+        p = tmp / "bad.yaml"
+        p.write_text(base + body, encoding="utf-8")
+        try:
+            load_config(p)
+        except ValueError as e:
+            assert word in str(e), (word, e)
+        else:
+            raise AssertionError(f"不正な設定が通った: {body!r}")
+    print("[test] OK: 設定値の書き間違いは読み込み時にエラーになる")
 
 
 async def test_handoff_lag(tmp: Path) -> None:
@@ -503,7 +670,14 @@ def test_http_endpoints(tmp: Path) -> None:
             )
             config.character.dir = REPO / "examples" / "characters"
             app = create_app(config)
-            client = TestClient(app)  # with を使わない=lifespan(manager.start)を走らせない
+            # with を使わない=lifespan(manager.start)を走らせない。送信元はループバック
+            client = TestClient(app, client=("127.0.0.1", 50000))
+            # ブラウザから(Origin 付き)・ループバック以外からの要求は拒否する
+            denied = client.post("/rotate", headers={"Origin": "https://example.com"})
+            assert denied.status_code == 403, denied.text
+            remote = TestClient(app)  # 送信元のホスト名は "testclient"(ループバックではない)
+            assert remote.post("/rotate").status_code == 403
+            remote.close()
             health = client.get("/health").json()
             if enabled:
                 assert health["daily_rotation"]["enabled"] is True, health
@@ -524,7 +698,7 @@ def test_http_endpoints(tmp: Path) -> None:
     finally:
         manager_mod.ClaudeSDKClient = original_client  # type: ignore[assignment]
         ManagerSession.rotate_session = original_rotate  # type: ignore[assignment]
-    print("[test] OK: POST /rotate で予約され、判定ループが切り替える(/health に状態)")
+    print("[test] OK: POST /rotate で予約され、判定ループが切り替える(ローカル以外・ブラウザからは 403)")
 
 
 def main() -> None:
@@ -541,6 +715,13 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as d:
         asyncio.run(test_handoff_lag(Path(d)))
     asyncio.run(test_rotate_session())
+    asyncio.run(test_morning_requires_idle())
+    asyncio.run(test_no_retry_after_failure())
+    asyncio.run(test_turn_state())
+    asyncio.run(test_utterance_during_rotation())
+    asyncio.run(test_user_return_cancels_evening())
+    with tempfile.TemporaryDirectory() as d:
+        test_config_validation(Path(d))
     with tempfile.TemporaryDirectory() as d:
         test_http_endpoints(Path(d))
     print()
