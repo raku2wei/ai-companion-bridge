@@ -8,13 +8,14 @@ REST エンドポイントとしてここに追加していく。
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import json
 import logging
 import time
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 
 from . import protocol
 from .config import AppConfig
@@ -26,6 +27,25 @@ logger = logging.getLogger(__name__)
 # 同一テキストの chat.message をこの秒数以内に再受信したら重複とみなして無視する。
 # ブラウザ側(React StrictMode 等)の多重接続・二重送信への防御。
 DUPLICATE_WINDOW_SEC = 2.0
+
+
+def _is_local_non_browser(request: Request) -> bool:
+    """同じマシンからの、ブラウザ以外(curl 等)の要求か。
+
+    POST /rotate のような操作系のエンドポイントの最小の歯止め。
+      - 送信元がループバック(127.0.0.1 / ::1)以外なら拒否する
+        (server.host を 0.0.0.0 にしていても、LAN からは叩けない)
+      - Origin ヘッダーが付いていれば拒否する。ブラウザは POST に必ず Origin を
+        付けるため、開いている Web ページから fetch で叩かれるのを防げる
+        (curl などは付けない)
+    """
+    if request.headers.get("origin") is not None:
+        return False
+    host = request.client.host if request.client else ""
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return host == "localhost"
 
 
 class ConnectionHub:
@@ -120,7 +140,37 @@ def create_app(config: AppConfig) -> FastAPI:
             "character": persona.id,
             "session_id": (manager.session_id or "")[:8] or None,
             "resumed": manager.resumed,
+            # 毎晩の入れ替え(config.yaml の daily_rotation)。無効時は null
+            "daily_rotation": (
+                manager.rotation_status()
+                if config.daily_rotation.enabled
+                else None
+            ),
         }
+
+    @app.post("/rotate")
+    async def rotate(request: Request) -> dict[str, Any]:
+        """セッションの入れ替えを予約する(curl -X POST http://127.0.0.1:8000/rotate)。
+
+        マネージャーが退勤の挨拶を受けて引き継ぎメモを更新したあとに叩く想定。
+        すぐには切り替えず、実行中のターン(この curl を叩いているマネージャーの
+        応答)が終わり、部下タスクもなくなってから切り替える。ブリッジの
+        プロセスは止まらず、Claude Code のセッションだけが新しくなる。
+        daily_rotation が無効でも予約は受け付け、判定ループがなければその場で
+        手すき待ちのタスクを起動する。
+
+        同じマシンからのブラウザ以外の要求だけを受け付ける(_is_local_non_browser)。
+        """
+        if not _is_local_non_browser(request):
+            logger.warning(
+                "POST /rotate を拒否しました (client=%s, origin=%s)",
+                request.client.host if request.client else None,
+                request.headers.get("origin"),
+            )
+            raise HTTPException(status_code=403, detail="local non-browser requests only")
+        result = manager.request_rotation(reason="POST /rotate")
+        manager.ensure_rotation_worker()
+        return result
 
     @app.websocket(config.server.ws_path)
     async def ws_endpoint(ws: WebSocket) -> None:

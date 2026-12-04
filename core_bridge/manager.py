@@ -21,9 +21,10 @@ import logging
 import time
 from collections import deque
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, time as dtime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from zoneinfo import ZoneInfo
 
 from claude_agent_sdk import (
     AssistantMessage,
@@ -31,7 +32,6 @@ from claude_agent_sdk import (
     ClaudeSDKClient,
     ResultMessage,
     SystemMessage,
-    TaskNotificationMessage,
     TextBlock,
 )
 
@@ -39,6 +39,7 @@ from . import protocol
 from .config import AppConfig
 from .emotion import parse_emotion_segments
 from .persona import CharacterPersona
+from .rotation import last_context_tokens, project_history_dir, session_started_at
 from .tts_warmup import TtsWarmup
 
 logger = logging.getLogger(__name__)
@@ -73,6 +74,40 @@ CLAUDE_AI_CONNECTOR_URLS: dict[str, str] = {
 PACING_BASE_TIMEOUT_SEC = 5.0
 PACING_PER_CHAR_SEC = 0.15
 PACING_MAX_TIMEOUT_SEC = 60.0
+
+# 入れ替え: ターン完了(ResultMessage)からこの秒数は切り替えない
+# (CLI が待ち行列の次のターンを続けて始めることがあるため)
+ROTATION_TURN_GRACE_SEC = 5.0
+# 部下タスクの開始通知からこの秒数を過ぎたものは、終了通知を取りこぼしたとみなして
+# 「作業中」の判定から外す(切り替えが永久に止まらないようにするため)
+RUNNING_TASK_STALE_SEC = 6 * 3600.0
+# 部下タスクの終了を表す状態(task_updated の patch.status)
+TERMINAL_TASK_STATUSES = frozenset({"completed", "failed", "stopped", "killed"})
+# 「ターン進行中」のまま SDK から何も届かずにこの秒数が過ぎたら、ResultMessage の
+# 取りこぼしなどで進行中の印が残ったとみなす(入れ替えが永久に止まらないようにするため)
+TURN_STALE_SEC = 30 * 60.0
+# 受信したときに「ターン進行中」とみなすメッセージの型(名前で見る。SDK の版で
+# 型の有無が違うため)。RateLimitEvent などターンの外でも届きうるものは含めない
+_TURN_MESSAGE_TYPES = frozenset({"AssistantMessage", "UserMessage", "StreamEvent"})
+# 切り替えの最中に届いた発話へ返す文言
+ROTATING_MESSAGE = "セッションを切り替え中です。少し待ってから、もう一度話しかけてください。"
+
+
+def current_time_line(now: datetime | None = None, tz: str = "Asia/Tokyo") -> str:
+    """マネージャーへ添える現在時刻の1行(例: [現在時刻 2026-10-27 21:45 JST])。
+
+    now は aware な datetime(タイムゾーン付き)を想定し、tz へ変換して分まで
+    出す。None なら現在時刻。末尾はタイムゾーンの略称(Asia/Tokyo なら JST)。
+    """
+    current = (now or datetime.now(timezone.utc)).astimezone(ZoneInfo(tz))
+    return f"[現在時刻 {current:%Y-%m-%d %H:%M} {current:%Z}]"
+
+
+def with_current_time(
+    text: str, now: datetime | None = None, tz: str = "Asia/Tokyo"
+) -> str:
+    """本文の先頭行に現在時刻の1行を付ける。"""
+    return f"{current_time_line(now, tz)}\n{text}"
 
 
 @dataclass
@@ -133,6 +168,28 @@ class ManagerSession:
         # 前回セッションからの復元(resume)に成功したかどうか
         self.session_id: str | None = None
         self.resumed: bool = False
+        # ターン進行中か(送信〜ResultMessage)と、最後にターンが終わった時刻
+        self._turn_active: bool = False
+        self._last_turn_end: float = 0.0
+        # SDK から最後に何か受信した時刻(進行中の印が残ったときの上限判定用)
+        self._last_message_at: float = 0.0
+        # 入れ替えの最中か(この間に届いた発話は受け付けない)
+        self._rotating: bool = False
+        # 自動の入れ替え(夕方・朝)に失敗した夕方の境界(ISO 文字列)。
+        # 同じ境界の間は自動ではやり直さない(失敗を毎分繰り返さないため)
+        self._rotation_failed_boundary: str | None = None
+        # 実行中の部下タスク(task_id → 開始通知を受けた monotonic 時刻)。
+        # 入れ替えは CLI プロセスを切り替えるため、部下が走っている間は待つ
+        # (プロセスごと部下が止まってしまう)
+        self._running_tasks: dict[str, float] = {}
+        # 毎晩の入れ替え(daily_rotation)の常駐タスクと状態
+        self._daily_task: asyncio.Task | None = None
+        # 予約された入れ替え(POST /rotate・夕方の引き継ぎ後)の理由
+        self._rotation_requested: str | None = None
+        # 夕方の引き継ぎ注記を送った夕方(evening_start の ISO 文字列。1夕方1回)
+        self.handoff_requested_at: str | None = None
+        self.last_rotated_at: str | None = None
+        self.last_rotation_skip: str | None = None
 
     # ---- ライフサイクル -------------------------------------------------
 
@@ -218,6 +275,9 @@ class ManagerSession:
 
         self._reader_task = asyncio.create_task(self._reader_loop())
         self._sender_task = asyncio.create_task(self._sender_loop())
+        # 毎晩の入れ替え(夕方の引き継ぎ注記+切り替え、朝の保険)
+        if self._config.daily_rotation.enabled:
+            self._daily_task = asyncio.create_task(self._daily_rotation_loop())
         # 起動直後に AivisSpeech を温めておく(失敗しても起動は継続)
         self._tts_warmup.schedule(force=True)
         logger.info(
@@ -271,7 +331,383 @@ class ManagerSession:
         if persist:
             self._save_session_id(session_id)
 
+    # ---- 毎晩のセッションの入れ替え(daily_rotation) ------------------------
+    #
+    # 切り替えのきっかけは3つ。
+    #   1. 退勤の挨拶: マネージャーが引き継ぎメモを更新して POST /rotate
+    #      → ターン終了・部下タスクなしを待って切り替え(ほかの条件は見ない)
+    #   2. 夕方以降の無操作: evening_start 以降に idle_minutes 無操作なら引き継ぎ注記
+    #      → その応答が終わったら切り替え
+    #   3. 朝の保険: 夜に切り替わらなかった日は、翌営業日以降に idle_minutes 無操作に
+    #      なった時点で切り替える(引き継ぎメモが最後の会話より古ければ見送り)
+    # 2 と 3 は「今のセッションが直近の営業日の夕方より前に始まっている」ときだけ動く
+    # (日付の記録を持たないので、再起動しても二重には動かない)。
+
+    def _track_task(self, message: Any) -> None:
+        """部下タスクの開始・終了を記録する(入れ替えを待つかどうかの判定用)。
+
+        SDK の版によって TaskStartedMessage などの型の有無や継承関係が違うため、
+        型ではなく subtype と data(無ければ同名の属性)で見る。
+        """
+        subtype = getattr(message, "subtype", None)
+        if subtype not in ("task_started", "task_notification", "task_updated"):
+            return
+        data = getattr(message, "data", None)
+        data = data if isinstance(data, dict) else {}
+
+        def field_of(name: str) -> Any:
+            value = data.get(name)
+            return value if value is not None else getattr(message, name, None)
+
+        task_id = field_of("task_id")
+        if not isinstance(task_id, str) or not task_id:
+            return
+        if subtype == "task_started":
+            self._running_tasks[task_id] = time.monotonic()
+            logger.info("部下タスク開始: id=%s %s", task_id, field_of("description"))
+        elif subtype == "task_notification":
+            # 部下タスクの完了通知。CLI がこの通知をマネージャー本人にも渡し、
+            # マネージャーの自発応答(AssistantMessage)が続けて流れてくる
+            self._running_tasks.pop(task_id, None)
+            logger.info(
+                "部下タスク通知: id=%s status=%s summary=%s",
+                task_id,
+                field_of("status"),
+                field_of("summary"),
+            )
+        else:  # task_updated
+            # 終了が task_updated だけで届くこともある(TaskStop など)
+            patch = field_of("patch")
+            if isinstance(patch, dict) and patch.get("status") in TERMINAL_TASK_STATUSES:
+                self._running_tasks.pop(task_id, None)
+
+    def running_task_count(self) -> int:
+        """実行中とみなす部下タスクの数(古すぎる記録は取りこぼしとして除外)。"""
+        now = time.monotonic()
+        for task_id, started in list(self._running_tasks.items()):
+            if now - started > RUNNING_TASK_STALE_SEC:
+                logger.warning(
+                    "部下タスク %s の終了通知が %.0f 時間届かないため実行中の判定から外します",
+                    task_id,
+                    RUNNING_TASK_STALE_SEC / 3600,
+                )
+                del self._running_tasks[task_id]
+        return len(self._running_tasks)
+
+    def _history_path(self) -> Path | None:
+        """今のセッションの履歴 jsonl(無ければ None)。"""
+        # 起動直後は最初のターンまで session_id が捕捉されないため、
+        # state.json に保存された ID(resume 先)で補う
+        session_id = self.session_id or self._load_saved_session_id()
+        if not session_id:
+            return None
+        path = project_history_dir(self._config.manager.cwd) / f"{session_id}.jsonl"
+        return path if path.exists() else None
+
+    def _current_context_tokens(self) -> int | None:
+        path = self._history_path()
+        return last_context_tokens(path) if path is not None else None
+
+    def session_started_at(self) -> datetime | None:
+        """今のセッションの開始時刻(履歴が無ければ None)。"""
+        path = self._history_path()
+        return session_started_at(path) if path is not None else None
+
+    def _transcript_idle_seconds(self) -> float | None:
+        """履歴 jsonl が最後に更新されてからの経過秒(取れなければ None)。
+
+        Claude Code はターンの進行にあわせて履歴へ追記するため、ユーザーとの
+        会話・自発発話・部下の完了報告のどれがあっても mtime が動く。
+        """
+        path = self._history_path()
+        if path is None:
+            return None
+        try:
+            return max(time.time() - path.stat().st_mtime, 0.0)
+        except OSError:
+            return None
+
+    def _handoff_path(self) -> Path:
+        path = Path(self._config.daily_rotation.handoff_path).expanduser()
+        return path if path.is_absolute() else Path(self._config.manager.cwd) / path
+
+    def _handoff_lag_hours(self) -> float | None:
+        """会話履歴の最終更新から見て、引き継ぎメモの更新がどれだけ古いか(時間)。
+
+        引き継ぎメモが会話より新しければ 0。どちらかが取れなければ None。
+        """
+        idle = self._transcript_idle_seconds()
+        try:
+            handoff_mtime = self._handoff_path().stat().st_mtime
+        except OSError:
+            return None
+        if idle is None:
+            return None
+        transcript_mtime = time.time() - idle
+        return max(transcript_mtime - handoff_mtime, 0.0) / 3600.0
+
+    def _is_idle_for_rotation(self) -> bool:
+        """ターンが終わっていて、切り替えてよい状態か(部下タスクは別途見る)。"""
+        if self._rotating or self._pending or self._spontaneous is not None:
+            return False
+        if self._turn_active:
+            if time.monotonic() - self._last_message_at < TURN_STALE_SEC:
+                return False
+            # ResultMessage の取りこぼし・CLI の停止などで進行中の印が残った
+            logger.warning(
+                "SDK から %.0f 分受信が無いため、ターン進行中の印を外します",
+                TURN_STALE_SEC / 60,
+            )
+            self._turn_active = False
+        # 応答完了直後に CLI が待ち行列の次のターンを始めることがあるため少し待つ
+        return time.monotonic() - self._last_turn_end >= ROTATION_TURN_GRACE_SEC
+
+    def _evening_boundary(self, now: datetime) -> datetime:
+        """直近の営業日の evening_start(now 以前で最も新しいもの)。"""
+        cfg = self._config.daily_rotation
+        start = dtime.fromisoformat(cfg.evening_start)
+        day = now.date()
+        for _ in range(8):
+            candidate = datetime.combine(day, start, now.tzinfo)
+            if candidate <= now and candidate.isoweekday() in cfg.business_days:
+                return candidate
+            day -= timedelta(days=1)
+        return datetime.combine(now.date(), start, now.tzinfo) - timedelta(days=7)
+
+    def _needs_rotation(self, now: datetime) -> bool:
+        """今のセッションが直近の営業日の夕方より前に始まっているか。"""
+        started = self.session_started_at()
+        if started is None:
+            # 新規セッションで履歴がまだない=切り替えたばかり
+            return False
+        return started < self._evening_boundary(now)
+
+    def request_rotation(self, reason: str) -> dict[str, Any]:
+        """入れ替えを予約する(POST /rotate)。実行はターン終了後。
+
+        マネージャー自身が Bash で POST /rotate を叩く場合、すぐ切り替えると
+        その Bash を実行中の CLI を落とすことになり、応答が途中で消える。
+        そこで予約だけして、ターンが終わり手すきになってから切り替える。
+        """
+        self._rotation_requested = reason
+        running = self.running_task_count()
+        logger.info(
+            "セッションの入れ替えを予約しました (reason=%s, 部下タスク実行中=%d)",
+            reason,
+            running,
+        )
+        return {"accepted": True, "reason": reason, "running_tasks": running}
+
+    def rotation_status(self) -> dict[str, Any]:
+        """/health に載せる入れ替えの状態。"""
+        started = self.session_started_at()
+        return {
+            "enabled": self._config.daily_rotation.enabled,
+            # 今のセッションの開始時刻(直近の営業日の evening_start より前なら切り替え対象)
+            "session_started_at": started.isoformat() if started else None,
+            "rotation_requested": self._rotation_requested,
+            "handoff_requested_at": self.handoff_requested_at,
+            "last_rotated_at": self.last_rotated_at,
+            "last_skip": self.last_rotation_skip,
+            "running_tasks": self.running_task_count(),
+        }
+
+    async def _daily_rotation_tick(self, now: datetime) -> None:
+        """入れ替えの1回分の判定(now は daily_rotation.timezone の現地時刻)。"""
+        cfg = self._config.daily_rotation
+
+        # 1. 予約済み(POST /rotate・夕方の引き継ぎ後)→ 手すきになったら切り替える
+        if self._rotation_requested is not None:
+            if self.running_task_count() or not self._is_idle_for_rotation():
+                return
+            reason = self._rotation_requested
+            self._rotation_requested = None
+            if not await self.rotate_session(reason=reason):
+                self.last_rotation_skip = f"{now:%Y-%m-%d %H:%M}: 切り替え失敗({reason})"
+                if reason == "evening-idle":
+                    self._rotation_failed_boundary = self._evening_boundary(now).isoformat()
+            return
+
+        if not cfg.enabled:
+            # 無効時は予約(POST /rotate)の実行だけを担う
+            return
+        if now.isoweekday() not in cfg.business_days or not self._needs_rotation(now):
+            return
+        if self._rotation_failed_boundary == self._evening_boundary(now).isoformat():
+            # この夕方の境界で一度失敗している。次の境界まで自動ではやり直さない
+            # (POST /rotate による手動の予約は受け付ける)
+            return
+        tokens = self._current_context_tokens()
+        if tokens is not None and tokens < cfg.min_context_tokens:
+            return
+        if self.running_task_count() or not self._is_idle_for_rotation():
+            return
+        idle = self._transcript_idle_seconds()
+        if idle is None:
+            return
+        evening = datetime.combine(
+            now.date(), dtime.fromisoformat(cfg.evening_start), now.tzinfo
+        )
+
+        # 2. 夕方以降の無操作 → 引き継ぎを頼み、その応答が終わったら切り替える
+        if now >= evening:
+            if (
+                idle >= cfg.idle_minutes * 60
+                and self.handoff_requested_at != evening.isoformat()
+            ):
+                note = cfg.handoff_note.replace("{handoff_path}", cfg.handoff_path)
+                if await self.inject_note(note):
+                    self.handoff_requested_at = evening.isoformat()
+                    self._rotation_requested = "evening-idle"
+                    logger.info(
+                        "夕方以降 %.0f 分無操作のため引き継ぎ注記を送りました(応答後に切り替え)",
+                        idle / 60,
+                    )
+            return
+
+        # 3. 朝の保険: 夜に切り替わらなかった → しばらく無操作で、引き継ぎが新しければ
+        #    切り替える。無操作を条件にしないと、日付をまたいだ深夜や昼間の会話の
+        #    合間(ターン終了から数秒)でも切り替わってしまう
+        if not cfg.morning_fallback or idle < cfg.idle_minutes * 60:
+            return
+        lag = self._handoff_lag_hours()
+        if lag is None or lag > cfg.handoff_max_lag_hours:
+            lag_text = f"{lag:.1f}" if lag is not None else "?"
+            skip = (
+                f"{now:%Y-%m-%d}: 朝の切り替えを見送り"
+                f"({cfg.handoff_path} が最後の会話より {lag_text} 時間古いか、見つからない)"
+            )
+            if self.last_rotation_skip != skip:
+                self.last_rotation_skip = skip
+                logger.warning("%s", skip)
+            return
+        if not await self.rotate_session(reason="morning-fallback"):
+            self._rotation_failed_boundary = self._evening_boundary(now).isoformat()
+            self.last_rotation_skip = (
+                f"{now:%Y-%m-%d %H:%M}: 切り替え失敗(morning-fallback)。"
+                "次の夕方の境界まで自動ではやり直さない"
+            )
+
+    def ensure_rotation_worker(self) -> None:
+        """予約を実行する判定ループが動いていなければ起動する(daily_rotation 無効時用)。"""
+        if self._daily_task is None or self._daily_task.done():
+            self._daily_task = asyncio.create_task(self._daily_rotation_loop())
+
+    async def _daily_rotation_loop(self) -> None:
+        cfg = self._config.daily_rotation
+        tz = ZoneInfo(cfg.timezone)
+        try:
+            while True:
+                try:
+                    await self._daily_rotation_tick(datetime.now(tz))
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception("入れ替えの判定中にエラー(処理は継続)")
+                await asyncio.sleep(cfg.check_seconds)
+        except asyncio.CancelledError:
+            return
+
+    def _backup_state_file(self) -> Path | None:
+        """state.json を state.json.bak-YYYYMMDD-HHMMSS へ退避する。"""
+        path = self._config.state_path
+        if not path.exists():
+            return None
+        backup = path.with_name(
+            f"{path.name}.bak-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        )
+        path.replace(backup)
+        return backup
+
+    async def rotate_session(self, reason: str) -> bool:
+        """プロセスを落とさずに新しいマネージャーセッションへ切り替える。
+
+        受信ループ停止 → 旧クライアント切断 → state.json を退避 → 新規セッション
+        → daily_rotation.startup_prompt を送ってセッション開始時の手順を実行させる。
+        新しいセッションの開始に失敗したら、state.json を戻して旧セッションへ
+        resume で戻る。AITuberKit との接続は切れない。
+        切り替えの最中に届いた発話には「切り替え中」のエラーを返す
+        (旧セッションへ送って応答が消える・新しいセッションの返事と取り違える、を防ぐ)。
+        """
+        # await より前に立てる(判定を通ってから切り替え始めるまでの隙間を作らない)
+        self._rotating = True
+        try:
+            return await self._rotate_session(reason)
+        finally:
+            self._rotating = False
+
+    async def _rotate_session(self, reason: str) -> bool:
+        old_client = self._client
+        old_session_id = self.session_id or self._load_saved_session_id()
+        logger.warning(
+            "セッションの入れ替えを開始します (reason=%s, 旧session_id=%s, 文脈=%s)",
+            reason,
+            old_session_id,
+            self._current_context_tokens(),
+        )
+        if self._reader_task:
+            self._reader_task.cancel()
+            try:
+                await self._reader_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            self._reader_task = None
+        self._client = None
+        if old_client is not None:
+            try:
+                await old_client.disconnect()
+            except Exception:
+                logger.warning("旧クライアントの切断に失敗しました", exc_info=True)
+        backup = self._backup_state_file()
+
+        # 新しいセッションの状態へリセット
+        self._running_tasks.clear()
+        self.session_id = None
+
+        try:
+            client = ClaudeSDKClient(options=self._build_options(None))
+            await client.connect()
+        except Exception:
+            logger.exception("新しいセッションの開始に失敗したため旧セッションへ戻します")
+            if backup is not None:
+                backup.replace(self._config.state_path)
+            self.session_id = old_session_id
+            try:
+                client = ClaudeSDKClient(options=self._build_options(old_session_id))
+                await client.connect()
+            except Exception:
+                logger.error(
+                    "旧セッションへの復帰にも失敗しました。ai-companion-bridge の再起動が必要です",
+                    exc_info=True,
+                )
+                return False
+            self._client = client
+            self.resumed = old_session_id is not None
+            self._reader_task = asyncio.create_task(self._reader_loop())
+            return False
+        self._client = client
+        self.resumed = False
+        self._turn_active = False
+        self.last_rotated_at = datetime.now(timezone.utc).isoformat()
+        self._reader_task = asyncio.create_task(self._reader_loop())
+        logger.warning(
+            "新しいセッションへ切り替えました (旧session_id=%s, 退避=%s)",
+            old_session_id,
+            backup,
+        )
+        prompt = self._config.daily_rotation.startup_prompt
+        if prompt:
+            try:
+                await self._query(client, prompt)
+                self._turn_active = True
+            except Exception:
+                logger.exception("新しいセッションへの開始指示の送信に失敗しました")
+        return True
+
     async def stop(self) -> None:
+        if self._daily_task:
+            self._daily_task.cancel()
+            self._daily_task = None
         if self._reader_task:
             self._reader_task.cancel()
             self._reader_task = None
@@ -282,20 +718,80 @@ class ManagerSession:
             await self._client.disconnect()
             self._client = None
 
+    # ---- マネージャーへの送信(共通の出口) -------------------------------
+
+    async def _query(self, client: Any, text: str) -> None:
+        """マネージャーへ本文を送る唯一の出口。
+
+        manager.inject_current_time が有効なら、送信の直前に
+        「[現在時刻 YYYY-MM-DD HH:MM JST]」を先頭行に付ける。
+        マネージャーへ送る経路を増やすときは、必ずここを通すこと。
+        """
+        if self._config.manager.inject_current_time:
+            text = with_current_time(
+                text, tz=self._config.manager.current_time_timezone
+            )
+        await client.query(text)
+        # 送った時点からターンが始まる(進行中の印が残ったときの上限判定の起点)
+        self._last_message_at = time.monotonic()
+
     # ---- ユーザー発話 ---------------------------------------------------
 
     async def handle_user_utterance(
         self, text: str, request_id: str, send: SendFn
     ) -> None:
         """AITuberKit から届いたユーザー発話をマネージャーへ渡す。"""
+        if self._rotating:
+            await send(protocol.chat_error("core", request_id, ROTATING_MESSAGE))
+            return
         if self._client is None:
             await send(protocol.chat_error("core", request_id, "マネージャー未起動"))
             return
+        if self._rotation_requested == "evening-idle":
+            # 夕方の引き継ぎ注記のあとにユーザーが戻ってきた。切り替えは取り消す
+            # (引き継ぎメモは更新済みなので、次は朝の保険が判定する)
+            self._rotation_requested = None
+            logger.info("夕方の引き継ぎ後にユーザーの発話があったため、切り替えの予約を取り消しました")
         # マネージャーが考えている間に AivisSpeech を温める(アイドル明けのみ)
         self._tts_warmup.schedule()
         self._pending.append(_PendingRequest(request_id=request_id, send=send))
-        await self._client.query(text)
+        await self._query(self._client, text)
+        self._turn_active = True
         logger.info("ユーザー発話をマネージャーへ送信: %r (requestId=%s)", text, request_id)
+
+    # ---- ユーザー発話を介さない注記(引き継ぎの依頼など) -------------------
+
+    async def inject_note(self, text: str) -> bool:
+        """ユーザー発話を介さずにマネージャーへ注記を送る。
+
+        _PendingRequest を作らずに送るだけなので、返ってきた応答は
+        部下タスクの完了報告と同じ自発発話の経路で読み上げられる。
+
+        戻り値 False は「今は送らなかった(呼び出し側で持ち越して)」の意味:
+          - マネージャー未接続
+          - 自発発話が無効(config の spontaneous.enabled: false)
+          - ユーザーとの会話が進行中(応答に割り込まないため)
+        """
+        if self._client is None or self._rotating:
+            logger.warning("注記の送信を要求されましたがマネージャー未接続(または切り替え中)です")
+            return False
+        if not self._config.spontaneous_enabled:
+            logger.info("自発発話が無効なため注記を送りません")
+            return False
+        if self._pending:
+            logger.info(
+                "ユーザーとの会話が進行中のため注記の送信を見送ります(%d件処理中)",
+                len(self._pending),
+            )
+            return False
+        try:
+            await self._query(self._client, text)
+        except Exception:
+            logger.exception("注記の送信に失敗しました")
+            return False
+        self._turn_active = True
+        logger.info("注記を送りました(%d文字, 先頭: %r)", len(text), text[:40])
+        return True
 
     # ---- 応答ストリームの常駐処理 -----------------------------------------
 
@@ -313,6 +809,18 @@ class ManagerSession:
             logger.exception("マネージャー応答ストリームが停止しました")
 
     async def _dispatch(self, message: Any) -> None:
+        # ターンの進行(部下の完了報告などの自発ターンは CLI が自分で始めるため、
+        # 応答・ツール結果・init の受信で進行中とみなす)。入れ替えの判定に使う
+        self._last_message_at = time.monotonic()
+        if isinstance(message, ResultMessage):
+            self._turn_active = False
+            self._last_turn_end = time.monotonic()
+        elif type(message).__name__ in _TURN_MESSAGE_TYPES or (
+            isinstance(message, SystemMessage) and message.subtype == "init"
+        ):
+            self._turn_active = True
+        # 部下タスクの開始・終了(task_started / task_notification / task_updated)
+        self._track_task(message)
         if isinstance(message, SystemMessage):
             # サブタイプ init のシステムメッセージに現行セッションIDが載っている
             if message.subtype == "init":
@@ -333,15 +841,6 @@ class ManagerSession:
             # ターン完了ごとに最新のセッションIDを state.json に保存する
             self._capture_session_id(message.session_id, persist=True)
             await self._finish_current()
-        elif isinstance(message, TaskNotificationMessage):
-            # 部下タスクの完了通知。CLI がこの通知をマネージャー本人にも渡し、
-            # マネージャーの自発応答(AssistantMessage)が続けて流れてくる
-            logger.info(
-                "部下タスク通知: id=%s status=%s summary=%s",
-                message.task_id,
-                message.status,
-                message.summary,
-            )
 
     def _current(self) -> _PendingRequest | None:
         if self._pending:

@@ -4,6 +4,8 @@ config.yaml
 # マネージャーセッションIDの永続化ファイル(自動生成)
 state.json
 state.json.tmp
+# 毎晩の入れ替え(daily_rotation)で退避した state.json(セッションIDを含む)
+state.json.bak-*
 
 # Python
 __pycache__/
